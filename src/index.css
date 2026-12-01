@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-fog: #eef1f4;
+  --color-ink: #17202e;
+  --color-muted: #667085;
+  --color-line: #d9dee5;
+  --color-accent: #2f4bff;
+  --color-danger: #c0362c;
+}
+
+@layer base {
+  body { @apply bg-fog font-sans text-ink antialiased; }
+}
+
+@layer components {
+  .btn { @apply inline-flex items-center justify-center rounded-md bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50; }
+  .btn-ghost { @apply inline-flex items-center justify-center rounded-md border border-line bg-white px-3 py-1.5 text-sm font-medium hover:bg-fog focus-visible:outline-2 focus-visible:outline-accent; }
+  .field { @apply w-full rounded-md border border-line bg-white px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-accent; }
+  .panel { @apply rounded-lg border border-line bg-white p-5; }
+}
