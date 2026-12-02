@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { CATEGORIES, type Category } from "../lib/categories";
+import { ITEMS_UPDATED_EVENT } from "../lib/events";
 import { listItems } from "../lib/items";
 import { errorMessage } from "../lib/errors";
 import type { Item } from "../lib/types";
@@ -28,6 +29,11 @@ export function useItems() {
 
   useEffect(() => {
     void reload();
+  }, [reload]);
+
+  useEffect(() => {
+    window.addEventListener(ITEMS_UPDATED_EVENT, reload);
+    return () => window.removeEventListener(ITEMS_UPDATED_EVENT, reload);
   }, [reload]);
 
   return { items, loading, error, reload };

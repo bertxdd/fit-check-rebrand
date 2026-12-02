@@ -1,6 +1,7 @@
 import { supabase } from "./supabase";
 import { downscale } from "./image";
 import { removeBg } from "./removeBg";
+import { notifyItemsUpdated } from "./events";
 import type { Category } from "./categories";
 import type { Item } from "./types";
 
@@ -13,7 +14,15 @@ export async function uploadItem(
 ): Promise<Item> {
   const small = await downscale(file);
   const { blob } = await removeBg(small, onProgress);
+  return saveProcessedItem(userId, label, category, blob);
+}
 
+export async function saveProcessedItem(
+  userId: string,
+  label: string,
+  category: Category,
+  blob: Blob
+): Promise<Item> {
   const path = `${userId}/${crypto.randomUUID()}.png`;
   const { error: uploadError } = await supabase.storage
     .from("wardrobe")
@@ -29,6 +38,7 @@ export async function uploadItem(
     await supabase.storage.from("wardrobe").remove([path]); // clean up orphan file
     throw error;
   }
+  notifyItemsUpdated();
   return data as Item;
 }
 
@@ -45,4 +55,5 @@ export async function deleteItem(item: Item) {
   const { error } = await supabase.from("items").delete().eq("id", item.id);
   if (error) throw error;
   await supabase.storage.from("wardrobe").remove([item.image_path]);
+  notifyItemsUpdated();
 }
