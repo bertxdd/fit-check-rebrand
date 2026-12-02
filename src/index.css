@@ -414,8 +414,13 @@ a { color: inherit; text-decoration: none; }
   ::selection { background: #3a3631; }
   .brand-period { color: #b8a07a; }
   .nav-link.active { box-shadow: 0 1px 5px #00000033; }
-  .btn:hover:not(:disabled) { background: #4a4640; border-color: #4a4640; }
-  .btn-secondary:hover:not(:disabled), .btn-ghost:hover:not(:disabled) { border-color: #4a4640; }
+  .btn { background: var(--ink); border-color: var(--ink); color: var(--canvas); }
+  .btn:hover:not(:disabled) { background: #e8e4dc; border-color: #e8e4dc; color: var(--canvas); }
+  .btn-add span { color: var(--canvas); }
+  .btn-secondary, .btn-ghost { background: var(--white); border-color: var(--line); color: var(--ink); }
+  .btn-secondary:hover:not(:disabled), .btn-ghost:hover:not(:disabled) { background: var(--stone); border-color: #4a4640; }
+  .filter-pill.selected { background: var(--ink); border-color: var(--ink); color: var(--canvas); }
+  .filter-pill.more-toggle.expanded { background: var(--ink); border-color: var(--ink); color: var(--canvas); }
   .avatar, .profile-large-avatar { background: #3a3631; color: #d4c8b8; }
   .eyebrow { color: #8b847a; }
   .search-field { color: #9c978e; }
