@@ -26,6 +26,7 @@ type StageInstance = {
   mannequin: Group;
   mannequinBase: Group;
   modelBounds: Box3;
+  bodyMeshes: import("three").Mesh[];
   outfit: Group;
   outfitTextures: Texture[];
   outfitItems: { category: Category; texture: Texture; layer: number }[];
@@ -43,8 +44,56 @@ type StageInstance = {
 
 type MannequinType = "female" | "male";
 
+type BodySource = { meshes: import("three").Mesh[]; mannequin: Group };
+
+type GarmentSpec = {
+  minY: number; // fraction of body height where the garment starts
+  maxY: number; // fraction where it ends
+  armX?: number; // |x| / width beyond which a triangle counts as arm
+  armMinY?: number; // lowest point of the sleeve
+  maxX?: number; // ignore anything wider than this, keeps hands out of lower garments
+  offset: number; // thickness as a fraction of height
+};
+
+// What we measured from the product photo.
+type GarmentAnalysis = {
+  color: import("three").Color; // main color of the item
+  accent: import("three").Color | null; // clearly different second color (e.g. a white sole), if any
+  height: number; // silhouette height in analysis pixels (0 = could not measure)
+  width: number; // widest part of the silhouette
+  hemWidth: number; // typical width near the bottom edge
+};
+
 const categoryOrder: Category[] = ["hat", "tshirt", "sweater", "hoodie", "jacket", "short", "socks", "shoes"];
 const normalizedModelHeight = 1.75;
+
+// Baseline shapes. The photo adjusts these (see resolveSpec), so they are only the starting point.
+const garmentSpecs: Record<string, GarmentSpec> = {
+  hat: { minY: 0.925, maxY: 1.0, offset: 0.012 },
+  tshirt: { minY: 0.5, maxY: 0.83, armX: 0.19, armMinY: 0.69, offset: 0.006 },
+  sweater: { minY: 0.46, maxY: 0.83, armX: 0.19, armMinY: 0.5, offset: 0.009 },
+  hoodie: { minY: 0.44, maxY: 0.83, armX: 0.19, armMinY: 0.5, offset: 0.012 },
+  jacket: { minY: 0.42, maxY: 0.83, armX: 0.19, armMinY: 0.5, offset: 0.015 },
+  short: { minY: 0.36, maxY: 0.54, maxX: 0.27, offset: 0.007 },
+  pants: { minY: 0.05, maxY: 0.54, maxX: 0.27, offset: 0.007 },
+  socks: { minY: 0.03, maxY: 0.14, maxX: 0.27, offset: 0.005 },
+  shoes: { minY: 0.0, maxY: 0.055, maxX: 0.27, offset: 0.012 },
+};
+
+// Calibration numbers for reading the photo. Tune these if lengths look off.
+const BOTTOM_FULL_LENGTH_RATIO = 2.0; // photo height / photo width of a full-length pair of pants
+const TOP_REFERENCE_RATIO: Record<string, number> = {
+  tshirt: 1.35, // photo height / hem width of a normal-length top
+  sweater: 1.4,
+  hoodie: 1.45,
+  jacket: 1.45,
+};
+const TOP_LOWEST_HEM = 0.49; // fraction of body height; roughly where the legs split
+const SLEEVELESS_SPAN = 1.12; // widest / hem width below this means no sleeves
+const SHORT_SLEEVE_SPAN = 1.3; // ...this is a short sleeve
+const LONG_SLEEVE_SPAN = 2.4; // ...and this is a full sleeve
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
 function bodyScale(THREE: ThreeModule, bodyType: MannequinType) {
   return bodyType === "female"
@@ -59,35 +108,12 @@ function computeBodyScale(THREE: ThreeModule, bodyType: MannequinType, bodyTypeV
   return new THREE.Vector3(base.x * typeFactor * sizeFactor, base.y * sizeFactor, base.z * typeFactor * sizeFactor);
 }
 
-function addTorsoShell(
-  THREE: ThreeModule,
-  parent: Group,
-  material: import("three").Material,
-  offset: number,
-  bounds: Box3,
-  bodyType: MannequinType,
-) {
-  const size = bounds.getSize(new THREE.Vector3());
-  const radiusX = size.x * (bodyType === "female" ? 0.25 : 0.27) + offset;
-  const radiusY = size.y * 0.16 + offset;
-  const radiusZ = size.z * 0.46 + offset;
-  const centerY = bounds.min.y + size.y * 0.68;
-  const front = new THREE.SphereGeometry(1, 48, 32, 0, Math.PI, 0, Math.PI);
-  const back = new THREE.SphereGeometry(1, 48, 32, Math.PI, Math.PI, 0, Math.PI);
-  [front, back].forEach((geometry) => {
-    const shell = new THREE.Mesh(geometry, material);
-    shell.position.set(0, centerY, 0);
-    shell.scale.set(radiusX, radiusY, radiusZ);
-    parent.add(shell);
-  });
-}
-
 function applyMannequinMaterial(THREE: ThreeModule, root: Group) {
   const material = new THREE.MeshPhysicalMaterial({
-    color: "#F7F5F2",
-    roughness: 0.22,
+    color: "#D6D0C6",
+    roughness: 0.3,
     metalness: 0.02,
-    clearcoat: 0.35,
+    clearcoat: 0.2,
     clearcoatRoughness: 0.25,
   });
   const oldMaterials = new Set<import("three").Material>();
@@ -158,50 +184,481 @@ function normalizeMannequin(THREE: ThreeModule, source: Group, bodyType: Mannequ
   return { mannequin, bounds };
 }
 
-function makeClothingMaterial(THREE: ThreeModule, texture: Texture) {
-  texture.needsUpdate = true;
-  return new THREE.MeshBasicMaterial({
-    map: texture,
-    transparent: true,
-    alphaTest: 0.1,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-  });
+// Reads the product photo: separates the item from the background, then measures its
+// average color and silhouette (length, width, width near the hem). Cached per texture.
+function analyzeGarment(THREE: ThreeModule, texture: Texture, category: Category): GarmentAnalysis {
+  if (texture.userData.analysis) return texture.userData.analysis as GarmentAnalysis;
+  const result: GarmentAnalysis = { color: new THREE.Color("#cccccc"), accent: null, height: 0, width: 0, hemWidth: 0 };
+  // Shoes have white soles that are close to a white photo background, so use a tighter cutoff.
+  const bgCutoff = category === "shoes" || category === "socks" ? 16 : 38;
+  try {
+    const image = texture.image as CanvasImageSource & { width: number; height: number };
+    const scale = 96 / Math.max(image.width, image.height);
+    const w = Math.max(8, Math.round(image.width * scale));
+    const h = Math.max(8, Math.round(image.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (ctx) {
+      ctx.drawImage(image, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      // Background = average of the opaque corner pixels.
+      const corners = [0, w - 1, (h - 1) * w, (h - 1) * w + w - 1];
+      let br = 0, bg = 0, bb = 0, bn = 0;
+      corners.forEach((p) => {
+        if (data[p * 4 + 3] < 40) return;
+        br += data[p * 4]; bg += data[p * 4 + 1]; bb += data[p * 4 + 2]; bn++;
+      });
+      const hasBg = bn > 0;
+      if (hasBg) { br /= bn; bg /= bn; bb /= bn; }
+
+      let r = 0, g = 0, b = 0, count = 0;
+      const rowMin = new Array<number>(h).fill(w);
+      const rowMax = new Array<number>(h).fill(-1);
+      const rowCount = new Array<number>(h).fill(0);
+      const pixels: number[] = []; // r,g,b of every item pixel
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (data[i + 3] < 40) continue;
+          if (hasBg && Math.hypot(data[i] - br, data[i + 1] - bg, data[i + 2] - bb) < bgCutoff) continue;
+          r += data[i]; g += data[i + 1]; b += data[i + 2]; count++;
+          pixels.push(data[i], data[i + 1], data[i + 2]);
+          rowCount[y]++;
+          if (x < rowMin[y]) rowMin[y] = x;
+          if (x > rowMax[y]) rowMax[y] = x;
+        }
+      }
+
+      if (count) {
+        result.color.setRGB(r / count / 255, g / count / 255, b / count / 255, THREE.SRGBColorSpace);
+
+        // Split the item's pixels into two color groups (2-means). A black shoe with a white sole
+        // should come out black, not the gray you get by averaging.
+        const lum = (k: number) => 0.299 * pixels[k] + 0.587 * pixels[k + 1] + 0.114 * pixels[k + 2];
+        let darkest = 0, lightest = 0;
+        for (let k = 0; k < pixels.length; k += 3) {
+          if (lum(k) < lum(darkest)) darkest = k;
+          if (lum(k) > lum(lightest)) lightest = k;
+        }
+        const centers = [
+          [pixels[darkest], pixels[darkest + 1], pixels[darkest + 2]],
+          [pixels[lightest], pixels[lightest + 1], pixels[lightest + 2]],
+        ];
+        const sums = [[0, 0, 0], [0, 0, 0]];
+        const counts = [0, 0];
+        for (let pass = 0; pass < 6; pass++) {
+          sums[0].fill(0); sums[1].fill(0); counts[0] = 0; counts[1] = 0;
+          for (let k = 0; k < pixels.length; k += 3) {
+            const d0 = Math.hypot(pixels[k] - centers[0][0], pixels[k + 1] - centers[0][1], pixels[k + 2] - centers[0][2]);
+            const d1 = Math.hypot(pixels[k] - centers[1][0], pixels[k + 1] - centers[1][1], pixels[k + 2] - centers[1][2]);
+            const c = d0 <= d1 ? 0 : 1;
+            sums[c][0] += pixels[k]; sums[c][1] += pixels[k + 1]; sums[c][2] += pixels[k + 2]; counts[c]++;
+          }
+          for (let c = 0; c < 2; c++) {
+            if (counts[c]) centers[c] = [sums[c][0] / counts[c], sums[c][1] / counts[c], sums[c][2] / counts[c]];
+          }
+        }
+        const total = counts[0] + counts[1];
+        const bigger = counts[0] >= counts[1] ? 0 : 1;
+        const smaller = 1 - bigger;
+        const separation = Math.hypot(
+          centers[0][0] - centers[1][0],
+          centers[0][1] - centers[1][1],
+          centers[0][2] - centers[1][2],
+        );
+        if (total && separation > 60 && counts[bigger] / total >= 0.55) {
+          const [mr, mg, mb] = centers[bigger];
+          result.color.setRGB(mr / 255, mg / 255, mb / 255, THREE.SRGBColorSpace);
+          if (counts[smaller] / total >= 0.06) {
+            const [ar, ag, ab] = centers[smaller];
+            result.accent = new THREE.Color().setRGB(ar / 255, ag / 255, ab / 255, THREE.SRGBColorSpace);
+          }
+        }
+      }
+
+      // Rows with only a couple of stray pixels do not count as part of the item.
+      const rows: number[] = [];
+      for (let y = 0; y < h; y++) if (rowCount[y] >= 2) rows.push(y);
+      if (rows.length >= 4) {
+        const top = rows[0];
+        const bottom = rows[rows.length - 1];
+        const extent = (y: number) => (rowCount[y] >= 2 ? rowMax[y] - rowMin[y] + 1 : 0);
+        let widest = 0;
+        for (let y = top; y <= bottom; y++) widest = Math.max(widest, extent(y));
+        const hemStart = bottom - Math.max(1, Math.round((bottom - top) * 0.2));
+        const hemRows: number[] = [];
+        for (let y = hemStart; y <= bottom; y++) if (extent(y) > 0) hemRows.push(extent(y));
+        hemRows.sort((a, c) => a - c);
+        result.height = bottom - top + 1;
+        result.width = widest;
+        result.hemWidth = hemRows.length ? hemRows[Math.floor(hemRows.length / 2)] : widest;
+      }
+    }
+  } catch {
+    // tainted canvas, keep fallback values
+  }
+  texture.userData.analysis = result;
+  return result;
 }
 
-function addClothingEllipsoid(
-  THREE: ThreeModule,
-  parent: Group,
-  material: import("three").Material,
-  position: Vector3,
-  scale: Vector3,
-) {
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), material);
-  mesh.position.copy(position);
-  mesh.scale.copy(scale);
-  parent.add(mesh);
+// Turns the baseline spec into one that matches what the photo shows:
+// long pants become long, shorts stay short, sleeves follow the photo, hems follow the photo length.
+function resolveSpec(category: Category, analysis: GarmentAnalysis, hasBottom: boolean): GarmentSpec | undefined {
+  const base = garmentSpecs[category];
+  if (!base) return undefined;
+  if (!analysis.height || !analysis.width || !analysis.hemWidth) return base;
+
+  if (category === "short" || (category as string) === "pants") {
+    const ratio = analysis.height / analysis.width;
+    const fraction = clamp(ratio / BOTTOM_FULL_LENGTH_RATIO, 0.2, 1);
+    const ankle = 0.05;
+    const minY = Math.max(ankle, base.maxY - fraction * (base.maxY - ankle));
+    return { ...base, minY };
+  }
+
+  const reference = TOP_REFERENCE_RATIO[category];
+  if (reference && base.armX !== undefined) {
+    const lengthScale = clamp(analysis.height / analysis.hemWidth / reference, 0.75, 1.3);
+    // Never go below the crotch line: tops have no width limit, so a longer hem would
+    // wrap the upper thighs and show through the pants as thin lines.
+    let minY = Math.max(TOP_LOWEST_HEM, base.maxY - (base.maxY - base.minY) * lengthScale);
+    // With pants or shorts on, end the top right where the bottoms begin so the two never
+    // overlap (overlapping layers leak thin slivers of the top through the bottoms).
+    if (hasBottom) minY = Math.max(minY, garmentSpecs.short.maxY - 0.015);
+
+    const span = analysis.width / analysis.hemWidth;
+    let armMinY: number;
+    if (span < SLEEVELESS_SPAN) {
+      armMinY = 0.8;
+    } else {
+      const t = clamp((span - SHORT_SLEEVE_SPAN) / (LONG_SLEEVE_SPAN - SHORT_SLEEVE_SPAN), 0, 1);
+      armMinY = 0.7 + (0.5 - 0.7) * t;
+    }
+    return { ...base, minY, armMinY };
+  }
+
+  return base;
 }
 
-function addClothingSleeve(
-  THREE: ThreeModule,
-  parent: Group,
-  material: import("three").Material,
-  start: Vector3,
-  end: Vector3,
-  startRadius: number,
-  endRadius: number,
-) {
-  const direction = end.clone().sub(start);
-  const mesh = new THREE.Mesh(
-    new THREE.CylinderGeometry(startRadius, endRadius, direction.length(), 28, 1, true),
-    material,
-  );
-  mesh.position.copy(start).add(end).multiplyScalar(0.5);
-  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
-  parent.add(mesh);
+type ClipVertex = { p: Vector3; n: Vector3 };
+
+// Cuts a polygon with a horizontal plane so hems are straight instead of jagged.
+function clipPolygonY(poly: ClipVertex[], limit: number, keepAbove: boolean): ClipVertex[] {
+  const out: ClipVertex[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const ad = keepAbove ? a.p.y - limit : limit - a.p.y;
+    const bd = keepAbove ? b.p.y - limit : limit - b.p.y;
+    if (ad >= 0) out.push(a);
+    if ((ad >= 0) !== (bd >= 0)) {
+      const t = ad / (ad - bd);
+      out.push({
+        p: a.p.clone().lerp(b.p, t),
+        n: a.n.clone().lerp(b.n, t).normalize(),
+      });
+    }
+  }
+  return out;
 }
+
+// ---------- Photo cutout: the wardrobe photo becomes the garment's texture ----------
+
+// Where one item (or one shoe of a pair) sits inside the cropped photo, in texture UV space.
+type PhotoRegion = {
+  u0: number;
+  u1: number;
+  vTop: number;
+  vBottom: number;
+  // pixel rectangle inside the crop (y from the top), used to build the row bands
+  px0: number;
+  px1: number;
+  py0: number;
+  py1: number;
+};
+
+type Cutout = {
+  photo: import("three").CanvasTexture; // cropped photo, background transparent (premultiplied)
+  bands: import("three").CanvasTexture; // 2 x N strip: dominant colour per row, per foot
+  regions: PhotoRegion[]; // [left foot / whole item, right foot]
+};
+
+const CUTOUT_MAX = 768; // longest side of the cutout canvas
+const SHOE_BAND_ROWS = 48; // vertical colour bands for shoes/socks (sole -> upper)
+
+// Most common colour in a pixel rectangle: 16 levels per channel, the fullest bucket wins and
+// is averaged. A dark shirt with a white print stays dark; a grey shoe with a white sole is
+// grey on the upper rows and white on the sole rows.
+const bucketCount = new Uint32Array(4096);
+const bucketSum = new Float64Array(4096 * 3);
+function dominantOf(
+  px: Uint8ClampedArray,
+  w: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+): [number, number, number] | null {
+  bucketCount.fill(0);
+  bucketSum.fill(0);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * w + x) * 4;
+      if (px[i + 3] < 128) continue;
+      const k = ((px[i] >> 4) << 8) | ((px[i + 1] >> 4) << 4) | (px[i + 2] >> 4);
+      bucketCount[k]++;
+      bucketSum[k * 3] += px[i];
+      bucketSum[k * 3 + 1] += px[i + 1];
+      bucketSum[k * 3 + 2] += px[i + 2];
+    }
+  }
+  let best = -1;
+  let bestN = 0;
+  for (let k = 0; k < 4096; k++) {
+    if (bucketCount[k] > bestN) {
+      bestN = bucketCount[k];
+      best = k;
+    }
+  }
+  if (best < 0) return null;
+  return [bucketSum[best * 3] / bestN, bucketSum[best * 3 + 1] / bestN, bucketSum[best * 3 + 2] / bestN];
+}
+
+// Removes the photo background with a flood fill that starts at the image border.
+// Because it only spreads from the outside, prints and logos INSIDE the garment are kept.
+// A pixel joins the background only if it is close to the background colour AND close to the
+// neighbour it is spreading from (the "step" limit), so a white sole is not eaten by a white backdrop.
+function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): Cutout | null {
+  const perFoot = category === "shoes" || category === "socks";
+  const maxDist = perFoot ? 18 : 44; // max colour distance from the background colour
+  const step = perFoot ? 5 : 14; // max colour jump between neighbouring pixels while spreading
+
+  try {
+    const image = texture.image as CanvasImageSource & { width: number; height: number };
+    const scale = Math.min(1, CUTOUT_MAX / Math.max(image.width, image.height));
+    const w = Math.max(8, Math.round(image.width * scale));
+    const h = Math.max(8, Math.round(image.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(image, 0, 0, w, h);
+    const imageData = ctx.getImageData(0, 0, w, h); // throws if the canvas is tainted
+    const px = imageData.data;
+
+    // Background colour = average of the opaque corner pixels.
+    const corners = [0, w - 1, (h - 1) * w, (h - 1) * w + w - 1];
+    let br = 0, bgc = 0, bb = 0, bn = 0;
+    corners.forEach((p) => {
+      if (px[p * 4 + 3] < 40) return;
+      br += px[p * 4]; bgc += px[p * 4 + 1]; bb += px[p * 4 + 2]; bn++;
+    });
+    const hasBg = bn > 0;
+    if (hasBg) { br /= bn; bgc /= bn; bb /= bn; }
+    const bgDist = (i: number) => (hasBg ? Math.hypot(px[i] - br, px[i + 1] - bgc, px[i + 2] - bb) : Infinity);
+    const isBg = (i: number) => px[i + 3] < 40 || bgDist(i) < maxDist;
+    const pixelDist = (i: number, j: number) => Math.hypot(px[i] - px[j], px[i + 1] - px[j + 1], px[i + 2] - px[j + 2]);
+
+    const mask = new Uint8Array(w * h); // 1 = background
+    const queue = new Int32Array(w * h);
+    let head = 0;
+    let tail = 0;
+    const seed = (x: number, y: number) => {
+      const p = y * w + x;
+      if (!mask[p] && isBg(p * 4)) { mask[p] = 1; queue[tail++] = p; }
+    };
+    for (let x = 0; x < w; x++) { seed(x, 0); seed(x, h - 1); }
+    for (let y = 0; y < h; y++) { seed(0, y); seed(w - 1, y); }
+    const join = (from: number, p: number) => {
+      if (mask[p]) return;
+      const i = p * 4;
+      const j = from * 4;
+      if (!isBg(i)) return;
+      if (px[i + 3] >= 40 && px[j + 3] >= 40 && pixelDist(i, j) > step) return;
+      mask[p] = 1;
+      queue[tail++] = p;
+    };
+    while (head < tail) {
+      const p = queue[head++];
+      const x = p % w;
+      const y = (p - x) / w;
+      if (x > 0) join(p, p - 1);
+      if (x < w - 1) join(p, p + 1);
+      if (y > 0) join(p, p - w);
+      if (y < h - 1) join(p, p + w);
+    }
+
+    // Peel one layer of light halo pixels off the edge (not for shoes: it would shave the white sole).
+    if (!perFoot && hasBg) {
+      const fringe: number[] = [];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const p = y * w + x;
+          if (mask[p]) continue;
+          const touches = (x > 0 && mask[p - 1]) || (x < w - 1 && mask[p + 1]) || (y > 0 && mask[p - w]) || (y < h - 1 && mask[p + w]);
+          if (touches && bgDist(p * 4) < maxDist * 1.7) fringe.push(p);
+        }
+      }
+      fringe.forEach((p) => { mask[p] = 1; });
+    }
+
+    // Apply the mask and measure the item's bounding box (ignoring stray single pixels).
+    const colCount = new Array<number>(w).fill(0);
+    const rowCount = new Array<number>(h).fill(0);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = y * w + x;
+        if (mask[p]) { px[p * 4 + 3] = 0; continue; }
+        if (px[p * 4 + 3] < 128) continue;
+        colCount[x]++;
+        rowCount[y]++;
+      }
+    }
+    let x0 = -1, x1 = -1, y0 = -1, y1 = -1;
+    for (let x = 0; x < w; x++) if (colCount[x] >= 2) { if (x0 < 0) x0 = x; x1 = x; }
+    for (let y = 0; y < h; y++) if (rowCount[y] >= 2) { if (y0 < 0) y0 = y; y1 = y; }
+    if (x0 < 0 || y0 < 0) return null;
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    if (bw < 4 || bh < 4) return null;
+
+    const overall = dominantOf(px, w, x0, x1 + 1, y0, y1 + 1);
+    if (!overall) return null;
+
+    // Cropped photo with transparent background.
+    ctx.putImageData(imageData, 0, 0);
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = bw;
+    cropCanvas.height = bh;
+    const cropCtx = cropCanvas.getContext("2d");
+    if (!cropCtx) return null;
+    cropCtx.drawImage(canvas, x0, y0, bw, bh, 0, 0, bw, bh);
+
+    // A rectangle of the crop (columns cx0..cx1), tightened to the rows that actually contain the item.
+    const toRegion = (cx0: number, cx1: number): PhotoRegion => {
+      let ry0 = bh;
+      let ry1 = -1;
+      for (let y = 0; y < bh; y++) {
+        let n = 0;
+        for (let x = cx0; x < cx1; x++) if (px[((y0 + y) * w + (x0 + x)) * 4 + 3] >= 128) n++;
+        if (n >= 2) { ry0 = Math.min(ry0, y); ry1 = Math.max(ry1, y); }
+      }
+      if (ry1 < 0) { ry0 = 0; ry1 = bh - 1; }
+      return {
+        u0: cx0 / bw,
+        u1: cx1 / bw,
+        vTop: 1 - ry0 / bh,
+        vBottom: 1 - (ry1 + 1) / bh,
+        px0: cx0,
+        px1: cx1,
+        py0: ry0,
+        py1: ry1 + 1,
+      };
+    };
+
+    // Shoes and socks usually come as a pair: find the gap (or the narrowest point) between the
+    // two and give each foot its own half of the photo. A single shoe is used for both feet.
+    let regions: PhotoRegion[] = [toRegion(0, bw), toRegion(0, bw)];
+    if (perFoot) {
+      const counts = colCount.slice(x0, x0 + bw);
+      let bestStart = -1;
+      let bestLen = 0;
+      let runStart = -1;
+      for (let c = 0; c <= bw; c++) {
+        const empty = c < bw && counts[c] < 2;
+        if (empty && runStart < 0) runStart = c;
+        if (!empty && runStart >= 0) {
+          const len = c - runStart;
+          if (runStart > 0 && c < bw && len > bestLen) { bestLen = len; bestStart = runStart; }
+          runStart = -1;
+        }
+      }
+      let splitA = -1;
+      let splitB = -1;
+      if (bestLen >= Math.max(3, bw * 0.02)) {
+        splitA = bestStart;
+        splitB = bestStart + bestLen;
+      } else {
+        const lo = Math.floor(bw * 0.3);
+        const hi = Math.ceil(bw * 0.7);
+        let valley = lo;
+        for (let c = lo; c <= hi; c++) if (counts[c] < counts[valley]) valley = c;
+        const leftPeak = Math.max(...counts.slice(0, valley + 1));
+        const rightPeak = Math.max(...counts.slice(valley));
+        if (counts[valley] < 0.7 * Math.min(leftPeak, rightPeak)) { splitA = valley; splitB = valley; }
+      }
+      if (splitA >= 4 && bw - splitB >= 4) regions = [toRegion(0, splitA), toRegion(splitB, bw)];
+    }
+
+    // Colour bands: what the item looks like from the sides and back, where the photo is not projected.
+    // Shoes/socks: one dominant colour per row, so the white sole stays a white sole all the way round.
+    // Everything else: one flat dominant colour.
+    const bandRows = perFoot ? SHOE_BAND_ROWS : 2;
+    const bandCanvas = document.createElement("canvas");
+    bandCanvas.width = 2;
+    bandCanvas.height = bandRows;
+    const bandCtx = bandCanvas.getContext("2d");
+    if (!bandCtx) return null;
+    for (let s = 0; s < 2; s++) {
+      const region = regions[s];
+      let previous: [number, number, number] = overall;
+      for (let r = 0; r < bandRows; r++) {
+        let color = overall;
+        if (perFoot) {
+          const span = region.py1 - region.py0;
+          const ya = region.py0 + Math.floor((span * r) / bandRows);
+          const yb = Math.max(ya + 1, region.py0 + Math.floor((span * (r + 1)) / bandRows));
+          color = dominantOf(px, w, x0 + region.px0, x0 + region.px1, y0 + ya, y0 + yb) ?? previous;
+          previous = color;
+        }
+        bandCtx.fillStyle = `rgb(${Math.round(color[0])},${Math.round(color[1])},${Math.round(color[2])})`;
+        bandCtx.fillRect(s, r, 1, 1);
+      }
+    }
+
+    const photo = new THREE.CanvasTexture(cropCanvas);
+    photo.colorSpace = THREE.SRGBColorSpace;
+    photo.premultiplyAlpha = true; // no dark fringe where the cutout edge is filtered
+    photo.anisotropy = texture.anisotropy;
+    photo.needsUpdate = true;
+
+    const bands = new THREE.CanvasTexture(bandCanvas);
+    bands.colorSpace = THREE.SRGBColorSpace;
+    bands.generateMipmaps = false;
+    bands.minFilter = THREE.LinearFilter;
+    bands.magFilter = THREE.LinearFilter;
+    bands.needsUpdate = true;
+
+    return { photo, bands, regions };
+  } catch {
+    return null; // tainted canvas: the caller falls back to a flat colour
+  }
+}
+
+function getCutout(THREE: ThreeModule, texture: Texture, category: Category): Cutout | null {
+  if (texture.userData.cutout !== undefined) return texture.userData.cutout as Cutout | null;
+  const cutout = buildCutout(THREE, texture, category);
+  texture.userData.cutout = cutout;
+  return cutout;
+}
+
+// Disposes a wardrobe texture together with the cutout textures built from it.
+function disposePhotoTexture(texture: Texture) {
+  const cutout = texture.userData.cutout as Cutout | null | undefined;
+  if (cutout) {
+    cutout.photo.dispose();
+    cutout.bands.dispose();
+  }
+  texture.userData.cutout = undefined;
+  texture.dispose();
+}
+
+// ---------- The garment ----------
 
 function addClothing(
   THREE: ThreeModule,
@@ -210,96 +667,178 @@ function addClothing(
   texture: Texture,
   layer: number,
   bounds: Box3,
-  bodyType: MannequinType,
+  _bodyType: MannequinType,
+  source: BodySource,
+  hasBottom = false,
 ) {
-  const material = makeClothingMaterial(THREE, texture);
+  const analysis = analyzeGarment(THREE, texture, category);
+  const spec = resolveSpec(category, analysis, hasBottom);
+  if (!spec) return;
+  if (import.meta.env.DEV) console.debug("[garment]", category, analysis, spec);
+
+  const perFoot = category === "shoes" || category === "socks";
+  const cutout = getCutout(THREE, texture, category);
+
   const size = bounds.getSize(new THREE.Vector3());
-  const offset = size.y * (0.004 + layer * 0.006);
-  const centerZ = bounds.getCenter(new THREE.Vector3()).z;
-  const point = (fraction: number) => bounds.min.y + size.y * fraction;
+  const center = bounds.getCenter(new THREE.Vector3());
+  const offset = size.y * (spec.offset + layer * 0.002);
+  const yAt = (fraction: number) => bounds.min.y + size.y * fraction;
 
-  if (category === "hat") {
-    const cap = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 36, 24, 0, Math.PI * 2, 0, Math.PI / 2),
-      material,
-    );
-    cap.position.set(0, point(0.965), centerZ);
-    cap.scale.set(size.x * (bodyType === "female" ? 0.135 : 0.145) + offset, size.y * 0.045 + offset, size.z * 0.44 + offset);
-    group.add(cap);
-    const brim = new THREE.Mesh(new THREE.TorusGeometry(size.x * 0.13 + offset, size.y * 0.008, 8, 36), material);
-    brim.rotation.x = Math.PI / 2;
-    brim.position.set(0, point(0.94), centerZ + size.z * 0.035);
-    group.add(brim);
-    return;
-  }
+  source.mannequin.updateWorldMatrix(true, false);
+  const inverse = source.mannequin.matrixWorld.clone().invert();
 
-  if (category === "tshirt" || category === "sweater" || category === "hoodie" || category === "jacket") {
-    addTorsoShell(THREE, group, material, offset, bounds, bodyType);
-    const shoulderX = size.x * 0.23;
-    const elbowX = size.x * 0.32;
-    const wristX = size.x * 0.38;
-    const armRadius = size.x * (bodyType === "female" ? 0.075 : 0.082) + offset;
-    [-1, 1].forEach((side) => {
-      const shoulder = new THREE.Vector3(side * shoulderX, point(0.8), centerZ);
-      const elbow = new THREE.Vector3(side * elbowX, point(0.65), centerZ + size.z * 0.025);
-      const wrist = new THREE.Vector3(side * wristX, point(0.49), centerZ + size.z * 0.04);
-      addClothingSleeve(THREE, group, material, shoulder, elbow, armRadius, armRadius * 0.82);
-      if (category !== "tshirt") {
-        addClothingSleeve(THREE, group, material, elbow, wrist, armRadius * 0.82, armRadius * 0.58);
+  // Every source mesh is merged into one geometry so the photo is projected over the whole garment.
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const sides: number[] = []; // per vertex: 0 = left foot / whole garment, 1 = right foot
+  let side = 0;
+  const emit = (poly: ClipVertex[]) => {
+    for (let k = 1; k < poly.length - 1; k++) {
+      [poly[0], poly[k], poly[k + 1]].forEach((v) => {
+        const p = v.p.clone().addScaledVector(v.n, offset);
+        positions.push(p.x, p.y, p.z);
+        normals.push(v.n.x, v.n.y, v.n.z);
+        sides.push(side);
+      });
+    }
+  };
+
+  source.meshes.forEach((mesh) => {
+    mesh.updateWorldMatrix(true, false);
+    const matrix = inverse.clone().multiply(mesh.matrixWorld);
+    const normalMatrix = new THREE.Matrix3().getNormalMatrix(matrix);
+    const geometry = mesh.geometry;
+    const pos = geometry.attributes.position;
+    if (!geometry.attributes.normal) geometry.computeVertexNormals();
+    const nor = geometry.attributes.normal;
+    const index = geometry.index;
+    const triangles = (index ? index.count : pos.count) / 3;
+
+    for (let t = 0; t < triangles; t++) {
+      const poly: ClipVertex[] = [];
+      for (let k = 0; k < 3; k++) {
+        const i = index ? index.getX(t * 3 + k) : t * 3 + k;
+        poly.push({
+          p: new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(matrix),
+          n: new THREE.Vector3().fromBufferAttribute(nor, i).applyMatrix3(normalMatrix).normalize(),
+        });
       }
-    });
-    return;
-  }
 
-  if (category === "short") {
-    const front = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 40, 28, 0, Math.PI, 0, Math.PI),
-      material,
-    );
-    const back = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 40, 28, Math.PI, Math.PI, 0, Math.PI),
-      material,
-    );
-    const centerY = point(0.455);
-    const radiusX = size.x * (bodyType === "female" ? 0.27 : 0.29) + offset;
-    const radiusY = size.y * 0.095 + offset;
-    const radiusZ = size.z * 0.48 + offset;
-    [front, back].forEach((shell) => {
-      shell.position.set(0, centerY, centerZ);
-      shell.scale.set(radiusX, radiusY, radiusZ);
-      group.add(shell);
-    });
-    [-1, 1].forEach((side) => {
-      const centerX = side * size.x * 0.145;
-      const top = new THREE.Vector3(centerX, point(0.45), centerZ);
-      const hem = new THREE.Vector3(centerX, point(0.36), centerZ);
-      addClothingSleeve(THREE, group, material, top, hem, size.x * 0.12 + offset, size.x * 0.105 + offset);
-    });
-    return;
-  }
+      const cx = (poly[0].p.x + poly[1].p.x + poly[2].p.x) / 3;
+      const fx = Math.abs(cx - center.x) / size.x;
+      if (spec.maxX !== undefined && fx > spec.maxX) continue;
 
-  if (category === "socks") {
-    [-1, 1].forEach((side) => {
-      const radius = Math.min(size.x * 0.105, size.z * 0.34) + offset;
-      const mesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(radius, radius * 0.9, size.y * 0.13, 32, 1, true),
-        material,
-      );
-      mesh.position.set(side * size.x * 0.15, point(0.115), centerZ);
-      group.add(mesh);
-    });
-    return;
-  }
+      const isArm = spec.armX !== undefined && fx > spec.armX;
+      const lo = yAt(isArm ? (spec.armMinY ?? spec.minY) : spec.minY);
+      const hi = yAt(spec.maxY);
 
-  [-1, 1].forEach((side) => {
-    addClothingEllipsoid(
-      THREE,
-      group,
-      material,
-      new THREE.Vector3(side * size.x * 0.16, point(0.03), centerZ + size.z * 0.13),
-      new THREE.Vector3(size.x * 0.15 + offset, size.y * 0.035 + offset, size.z * 0.4 + offset),
-    );
+      let clipped = clipPolygonY(poly, lo, true);
+      if (clipped.length < 3) continue;
+      clipped = clipPolygonY(clipped, hi, false);
+      if (clipped.length < 3) continue;
+
+      side = perFoot && cx >= center.x ? 1 : 0;
+      emit(clipped);
+    }
   });
+
+  if (!positions.length) return;
+  const vertexCount = positions.length / 3;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+
+  let material: import("three").MeshStandardMaterial;
+  if (cutout) {
+    // Projection mapping: each vertex looks up the photo by where it stands on the mannequin
+    // (x across, y up), so the print lands where it sits on the real garment.
+    // Shoes: each foot reads its own shoe from the photo, rows of the photo map to rows of the shoe.
+    const ext = [
+      { minX: Infinity, maxX: -Infinity },
+      { minX: Infinity, maxX: -Infinity },
+    ];
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < vertexCount; i++) {
+      const x = positions[i * 3];
+      const y = positions[i * 3 + 1];
+      const e = ext[sides[i]];
+      if (x < e.minX) e.minX = x;
+      if (x > e.maxX) e.maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const projUv = new Float32Array(vertexCount * 2);
+    const bandUv = new Float32Array(vertexCount * 2);
+    for (let i = 0; i < vertexCount; i++) {
+      const s = sides[i];
+      const region = cutout.regions[s] ?? cutout.regions[0];
+      const e = ext[s];
+      const tx = (positions[i * 3] - e.minX) / Math.max(e.maxX - e.minX, 1e-6);
+      const ty = (positions[i * 3 + 1] - minY) / Math.max(maxY - minY, 1e-6);
+      projUv[i * 2] = region.u0 + tx * (region.u1 - region.u0);
+      projUv[i * 2 + 1] = region.vBottom + ty * (region.vTop - region.vBottom);
+      bandUv[i * 2] = 0.25 + 0.5 * s; // texel centre of the 2-wide band strip
+      bandUv[i * 2 + 1] = ty; // canvas row 0 (top of the item) is v = 1 after the texture flip
+    }
+    geometry.setAttribute("projUv", new THREE.BufferAttribute(projUv, 2));
+    geometry.setAttribute("bandUv", new THREE.BufferAttribute(bandUv, 2));
+
+    material = new THREE.MeshStandardMaterial({
+      color: "#ffffff",
+      roughness: 0.92,
+      metalness: 0,
+      envMapIntensity: 0.35,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.photoMap = { value: cutout.photo };
+      shader.uniforms.bandMap = { value: cutout.bands };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nattribute vec2 projUv;\nattribute vec2 bandUv;\nvarying vec2 vProjUv;\nvarying vec2 vBandUv;\nvarying float vFacing;",
+        )
+        .replace(
+          "#include <begin_vertex>",
+          "#include <begin_vertex>\nvProjUv = projUv;\nvBandUv = bandUv;\nvFacing = normal.z;",
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nuniform sampler2D photoMap;\nuniform sampler2D bandMap;\nvarying vec2 vProjUv;\nvarying vec2 vBandUv;\nvarying float vFacing;",
+        )
+        .replace(
+          "#include <map_fragment>",
+          `
+          // Sides and back: plain colour taken from the photo (flat, or per-row for shoes).
+          vec3 baseColor = texture2D(bandMap, vBandUv).rgb;
+          // Front-facing surfaces: the cut-out photo itself (premultiplied alpha).
+          vec4 photo = texture2D(photoMap, vProjUv);
+          float inside = step(0.0, vProjUv.x) * step(vProjUv.x, 1.0) * step(0.0, vProjUv.y) * step(vProjUv.y, 1.0);
+          float facing = smoothstep(0.05, 0.45, vFacing) * inside;
+          diffuseColor.rgb = baseColor * (1.0 - photo.a * facing) + photo.rgb * facing;
+          `,
+        );
+    };
+    material.customProgramCacheKey = () => "garment-photo-projection";
+  } else {
+    // Photo could not be read (e.g. cross-origin): fall back to the measured flat colour.
+    material = new THREE.MeshStandardMaterial({
+      color: analysis.color,
+      roughness: 0.92,
+      metalness: 0,
+      envMapIntensity: 0.35,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+  }
+
+  const piece = new THREE.Mesh(geometry, material);
+  piece.castShadow = true;
+  piece.renderOrder = layer + 1;
+  group.add(piece);
 }
 
 function disposeObject(root: Group, disposeTextures = true) {
@@ -328,8 +867,12 @@ function rebuildOutfit(instance: StageInstance, bodyType: MannequinType) {
   disposeObject(instance.outfit, false);
   instance.outfit = new instance.THREE.Group();
   instance.mannequin.add(instance.outfit);
+  const hasBottom = instance.outfitItems.some(({ category }) => category === "short" || (category as string) === "pants");
   instance.outfitItems.forEach(({ category, texture, layer }) => {
-    addClothing(instance.THREE, instance.outfit, category, texture, layer, instance.modelBounds, bodyType);
+    addClothing(instance.THREE, instance.outfit, category, texture, layer, instance.modelBounds, bodyType, {
+      meshes: instance.bodyMeshes,
+      mannequin: instance.mannequin,
+    }, hasBottom);
   });
   instance.outfit.scale.setScalar(instance.outfitItems.length ? 0.94 : 1);
   instance.popStartedAt = instance.outfitItems.length ? performance.now() : 0;
@@ -417,7 +960,7 @@ export default function MannequinStage({
         const width = Math.max(host.clientWidth, 1);
         const height = Math.max(host.clientHeight, 1);
         const scene = new THREE.Scene();
-        scene.background = new THREE.Color("#F7F5F0");
+        scene.background = new THREE.Color("#E9E1D5");
         const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
         camera.position.set(0, 0.95, 3.6);
         const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
@@ -464,6 +1007,11 @@ export default function MannequinStage({
         pmrem.dispose();
 
         applyMannequinMaterial(THREE, gltf.scene);
+        const bodyMeshes: import("three").Mesh[] = [];
+        gltf.scene.traverse((child) => {
+          const mesh = child as import("three").Mesh;
+          if (mesh.isMesh) bodyMeshes.push(mesh);
+        });
         const { mannequin, bounds } = normalizeMannequin(THREE, gltf.scene, bodyTypeRef.current);
         const mannequinBase = new THREE.Group();
         mannequinBase.add(mannequin);
@@ -481,6 +1029,7 @@ export default function MannequinStage({
           mannequin,
           mannequinBase,
           modelBounds: bounds,
+          bodyMeshes,
           outfit,
           outfitTextures: [],
           outfitItems: [],
@@ -555,7 +1104,7 @@ export default function MannequinStage({
       cancelAnimationFrame(instance.animationFrame);
       instance.controls.dispose();
       disposeObject(instance.mannequin);
-      instance.outfitTextures.forEach((texture) => texture.dispose());
+      instance.outfitTextures.forEach(disposePhotoTexture);
       instance.scene.environment = null;
       instance.environment.dispose();
       instance.renderer.dispose();
@@ -584,7 +1133,7 @@ export default function MannequinStage({
     const previousOutfit = instance.outfit;
     instance.mannequin.remove(previousOutfit);
     disposeObject(previousOutfit);
-    instance.outfitTextures.forEach((texture) => texture.dispose());
+    instance.outfitTextures.forEach(disposePhotoTexture);
     instance.outfitTextures = [];
     instance.outfitItems = [];
     instance.outfit = outfit;
@@ -644,6 +1193,8 @@ export default function MannequinStage({
           result.layer,
           activeInstance.modelBounds,
           bodyTypeRef.current,
+          { meshes: activeInstance.bodyMeshes, mannequin: activeInstance.mannequin },
+          results.some((entry) => "texture" in entry && (entry.category === "short" || (entry.category as string) === "pants")),
         );
       });
 
