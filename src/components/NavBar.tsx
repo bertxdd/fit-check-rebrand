@@ -12,7 +12,9 @@ export default function NavBar({ itemCount, onAdd }: Props) {
   const [signOutError, setSignOutError] = useState("");
   const [darkMode, setDarkMode] = useState(() => {
     if (typeof window !== "undefined") {
-      return document.documentElement.getAttribute("data-theme") === "dark";
+      const stored = localStorage.getItem("darkMode");
+      if (stored !== null) return stored === "true";
+      return window.matchMedia("(prefers-color-scheme: dark)").matches;
     }
     return false;
   });
@@ -47,6 +49,11 @@ export default function NavBar({ itemCount, onAdd }: Props) {
     document.documentElement.setAttribute("data-theme", darkMode ? "dark" : "light");
     localStorage.setItem("darkMode", darkMode ? "true" : "false");
   }, [darkMode]);
+
+  // Initialize theme on mount
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", darkMode ? "dark" : "light");
+  }, []);
 
   async function signOut() {
     try {
