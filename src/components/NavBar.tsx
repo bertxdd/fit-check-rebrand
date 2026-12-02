@@ -102,7 +102,7 @@ export default function NavBar({ itemCount, onAdd }: Props) {
                   <Link role="menuitem" to="/profile" onClick={() => setMenuOpen(false)}>Your profile</Link>
                   <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '6px 0' }} />
                   <button role="menuitem" onClick={toggleDarkMode} style={{ display: 'flex', alignItems: 'center', gap: '10px', width: '100%', padding: '10px', border: 0, borderRadius: '4px', background: 'transparent', textAlign: 'left', fontSize: '12px', cursor: 'pointer' }}>
-                    {darkMode ? "☀" : "🌙"} {darkMode ? "Light mode" : "Dark mode"}
+                    {darkMode ? "Light mode" : "Dark mode"}
                   </button>
                   <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '6px 0' }} />
                   <Link role="menuitem" to="/about" onClick={() => setMenuOpen(false)}>About</Link>
