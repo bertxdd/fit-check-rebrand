@@ -350,6 +350,7 @@ a {
   margin: 32px 0 23px;
   overflow-x: auto;
   scrollbar-width: none;
+  padding-right: 16px;
 }
 .filter-row::-webkit-scrollbar {
   display: none;
@@ -382,6 +383,7 @@ a {
 }
 .more-toggle {
   border-color: var(--line);
+  flex-shrink: 0;
 }
 .more-toggle:hover {
   background: var(--stone);

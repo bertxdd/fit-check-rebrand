@@ -15,9 +15,9 @@ const defaultPositions: Record<Category, { top: number; left: number; width: num
   scarf: { top: 5, left: 15, width: 70, height: 10, rotate: 3 },
   gloves: { top: 33, left: 5, width: 24, height: 24 },
   belt: { top: 50, left: 30, width: 40, height: 5 },
-  short: { top: 40, left: 28, width: 44, height: 40 },
-  pants: { top: 46, left: 28, width: 44, height: 52 },
-  skirt: { top: 48, left: 28, width: 44, height: 32 },
+  short: { top: 53, left: 28, width: 44, height: 28 },
+  pants: { top: 50, left: 28, width: 44, height: 52 },
+  skirt: { top: 52, left: 28, width: 44, height: 32 },
   socks: { top: 78, left: 35, width: 30, height: 18 },
   shoes: { top: 70, left: 22, width: 56, height: 26 },
   bag: { top: 5, left: 62, width: 24, height: 28 },
@@ -41,21 +41,38 @@ function savePositions(positions: Record<Category, { top: number; left: number; 
 }
 
 export default function FlatLay({ selection }: { selection: Selection }) {
+  console.log("[FlatLay] Rendering with selection:", Object.keys(selection));
+  
   const [positions, setPositions] = useState<Record<Category, { top: number; left: number; width: number; height: number; rotate?: number }>>(() => 
     loadPositions() ?? defaultPositions
   );
   const [draggingCategory, setDraggingCategory] = useState<Category | null>(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     savePositions(positions);
   }, [positions]);
 
-  const entries = useMemo(() =>
-    CATEGORIES
-      .filter((category): category is Category => !!selection[category])
-      .map((category) => ({ category, item: selection[category]!, pos: positions[category] ?? defaultPositions[category] }))
-  , [selection, positions]);
+  const entries = useMemo(() => {
+    try {
+      return CATEGORIES
+        .filter((category): category is Category => !!selection[category])
+        .map((category) => ({ category, item: selection[category]!, pos: positions[category] ?? defaultPositions[category] }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to render flat lay");
+      return [];
+    }
+  }, [selection, positions]);
+
+  if (error) {
+    return (
+      <div className="flatlay-empty" role="alert">
+        <p className="eyebrow" style={{ marginTop: 16 }}>Error</p>
+        <p style={{ color: 'var(--muted)', fontSize: 13 }}>{error}</p>
+      </div>
+    );
+  }
 
   if (!entries.length) {
     return (
@@ -73,44 +90,60 @@ export default function FlatLay({ selection }: { selection: Selection }) {
   }
 
   const handleDragStart = useCallback((e: React.DragEvent, category: Category) => {
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setDragOffset({
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    });
-    setDraggingCategory(category);
-    e.dataTransfer.effectAllowed = "move";
-    (e.currentTarget as HTMLElement).classList.add("dragging");
+    try {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      setDragOffset({
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+      });
+      setDraggingCategory(category);
+      e.dataTransfer.effectAllowed = "move";
+      (e.currentTarget as HTMLElement).classList.add("dragging");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Drag start failed");
+    }
   }, []);
 
   const handleDragEnd = useCallback((e: React.DragEvent) => {
-    (e.currentTarget as HTMLElement).classList.remove("dragging");
-    setDraggingCategory(null);
+    try {
+      (e.currentTarget as HTMLElement).classList.remove("dragging");
+      setDraggingCategory(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Drag end failed");
+    }
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
+    try {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Drag over failed");
+    }
   }, []);
 
   const handleDrop = useCallback((e: React.DragEvent, category: Category) => {
-    e.preventDefault();
-    if (!draggingCategory || draggingCategory === category) return;
+    try {
+      e.preventDefault();
+      if (!draggingCategory || draggingCategory === category) return;
 
-    const surfaceRect = (e.currentTarget as HTMLElement).closest(".flatlay-surface")?.getBoundingClientRect();
-    if (!surfaceRect) return;
+      const surfaceRect = (e.currentTarget as HTMLElement).closest(".flatlay-surface")?.getBoundingClientRect();
+      if (!surfaceRect) return;
 
-    const newLeft = ((e.clientX - surfaceRect.left - dragOffset.x) / surfaceRect.width) * 100;
-    const newTop = ((e.clientY - surfaceRect.top - dragOffset.y) / surfaceRect.height) * 100;
+      const newLeft = ((e.clientX - surfaceRect.left - dragOffset.x) / surfaceRect.width) * 100;
+      const newTop = ((e.clientY - surfaceRect.top - dragOffset.y) / surfaceRect.height) * 100;
 
-    setPositions((prev) => ({
-      ...prev,
-      [draggingCategory]: {
-        ...prev[draggingCategory]!,
-        left: Math.max(0, Math.min(100 - prev[draggingCategory]!.width, newLeft)),
-        top: Math.max(0, Math.min(100 - prev[draggingCategory]!.height, newTop)),
-      },
-    }));
+      setPositions((prev) => ({
+        ...prev,
+        [draggingCategory]: {
+          ...prev[draggingCategory]!,
+          left: Math.max(0, Math.min(100 - (prev[draggingCategory]?.width ?? 30), newLeft)),
+          top: Math.max(0, Math.min(100 - (prev[draggingCategory]?.height ?? 30), newTop)),
+        },
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Drop failed");
+    }
   }, [draggingCategory, dragOffset]);
 
   const resetPositions = useCallback(() => {
@@ -145,6 +178,10 @@ export default function FlatLay({ selection }: { selection: Selection }) {
               className="flatlay-image"
               loading="lazy"
               draggable={false}
+              onError={(e) => {
+                console.error("Failed to load image:", item.image_path);
+                (e.target as HTMLImageElement).style.display = "none";
+              }}
             />
             <span className="flatlay-label">{category}</span>
           </div>
