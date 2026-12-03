@@ -24,7 +24,6 @@ export default function Fits() {
   const [selection, setSelection] = useState<Selection>({});
   const [locked, setLocked] = useState<Set<Category>>(new Set());
   const [rackCategory, setRackCategory] = useState<Category>("tshirt");
-  const [mannequinType, setMannequinType] = useState<"female" | "male">("female");
   const [bodyTypeValue, setBodyTypeValue] = useState(50);
   const [bodySizeValue, setBodySizeValue] = useState(100);
   const [bodyPanelOpen, setBodyPanelOpen] = useState(false);
@@ -174,17 +173,12 @@ export default function Fits() {
                   <button className={viewMode === "mannequin" ? "active" : ""} onClick={() => setViewMode("mannequin")} aria-pressed={viewMode === "mannequin"}>Mannequin</button>
                   <button className={viewMode === "flatlay" ? "active" : ""} onClick={() => setViewMode("flatlay")} aria-pressed={viewMode === "flatlay"}>Flat Lay</button>
                 </div>
-                <div className="body-type-toggle" role="group" aria-label="Mannequin body type">
-                  <span className="body-type-label">Mannequin:</span>
-                  <button className={mannequinType === "male" ? "active" : ""} onClick={() => setMannequinType("male")} aria-pressed={mannequinType === "male"}>Male</button>
-                  <button className={mannequinType === "female" ? "active" : ""} onClick={() => setMannequinType("female")} aria-pressed={mannequinType === "female"}>Female</button>
-                </div>
               </div>
             </div>
             {viewMode === "mannequin" ? (
               <MannequinStage
                 selection={selection}
-                bodyType={mannequinType}
+                bodyType="female"
                 bodyTypeValue={bodyTypeValue}
                 bodySizeValue={bodySizeValue}
                 bodyPanelOpen={bodyPanelOpen}
