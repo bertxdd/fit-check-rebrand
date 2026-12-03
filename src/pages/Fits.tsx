@@ -8,6 +8,7 @@ import { imageUrl } from "../lib/supabase";
 import { errorMessage } from "../lib/errors";
 import type { Item } from "../lib/types";
 import MannequinStage from "../components/MannequinStage";
+import FlatLay from "../components/FlatLay";
 
 type FitRow = {
   id: string;
@@ -27,6 +28,7 @@ export default function Fits() {
   const [bodyTypeValue, setBodyTypeValue] = useState(50);
   const [bodySizeValue, setBodySizeValue] = useState(100);
   const [bodyPanelOpen, setBodyPanelOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"mannequin" | "flatlay">("mannequin");
   const [name, setName] = useState("");
   const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
   const [fits, setFits] = useState<FitRow[]>([]);
@@ -168,6 +170,10 @@ export default function Fits() {
               <div><p className="eyebrow">THE MANNEQUIN STUDIO</p><h2>Your look</h2></div>
               <div className="canvas-stage-actions">
                 <span className="piece-count">{Object.keys(selection).length} pieces</span>
+                <div className="view-mode-toggle" role="group" aria-label="View mode">
+                  <button className={viewMode === "mannequin" ? "active" : ""} onClick={() => setViewMode("mannequin")} aria-pressed={viewMode === "mannequin"}>Mannequin</button>
+                  <button className={viewMode === "flatlay" ? "active" : ""} onClick={() => setViewMode("flatlay")} aria-pressed={viewMode === "flatlay"}>Flat Lay</button>
+                </div>
                 <div className="body-type-toggle" role="group" aria-label="Mannequin body type">
                   <span className="body-type-label">Mannequin:</span>
                   <button className={mannequinType === "male" ? "active" : ""} onClick={() => setMannequinType("male")} aria-pressed={mannequinType === "male"}>Male</button>
@@ -175,17 +181,21 @@ export default function Fits() {
                 </div>
               </div>
             </div>
-            <MannequinStage
-              selection={selection}
-              bodyType={mannequinType}
-              bodyTypeValue={bodyTypeValue}
-              bodySizeValue={bodySizeValue}
-              bodyPanelOpen={bodyPanelOpen}
-              onBodyPanelToggle={() => setBodyPanelOpen((open) => !open)}
-              onBodyTypeChange={setBodyTypeValue}
-              onBodySizeChange={setBodySizeValue}
-              onBodyReset={resetBodyProportions}
-            />
+            {viewMode === "mannequin" ? (
+              <MannequinStage
+                selection={selection}
+                bodyType={mannequinType}
+                bodyTypeValue={bodyTypeValue}
+                bodySizeValue={bodySizeValue}
+                bodyPanelOpen={bodyPanelOpen}
+                onBodyPanelToggle={() => setBodyPanelOpen((open) => !open)}
+                onBodyTypeChange={setBodyTypeValue}
+                onBodySizeChange={setBodySizeValue}
+                onBodyReset={resetBodyProportions}
+              />
+            ) : (
+              <FlatLay selection={selection} />
+            )}
             <div className="slot-list">
               {stackOrder.map((category) => {
                 const item = selection[category];
