@@ -2,8 +2,42 @@ import { supabase } from "./supabase";
 import { downscale } from "./image";
 import { removeBg } from "./removeBg";
 import { notifyItemsUpdated } from "./events";
+import { computeImageHash } from "./perceptualHash";
 import type { Category } from "./categories";
 import type { Item } from "./types";
+
+const HASH_STORAGE_KEY = "fitcheck-item-hashes";
+
+function getStoredHashes(): Map<string, string> {
+  try {
+    const stored = localStorage.getItem(HASH_STORAGE_KEY);
+    if (stored) {
+      const obj = JSON.parse(stored);
+      return new Map(Object.entries(obj));
+    }
+  } catch {}
+  return new Map();
+}
+
+function saveHash(itemId: string, hash: string) {
+  const hashes = getStoredHashes();
+  hashes.set(itemId, hash);
+  try {
+    localStorage.setItem(HASH_STORAGE_KEY, JSON.stringify(Object.fromEntries(hashes)));
+  } catch {}
+}
+
+function removeHash(itemId: string) {
+  const hashes = getStoredHashes();
+  hashes.delete(itemId);
+  try {
+    localStorage.setItem(HASH_STORAGE_KEY, JSON.stringify(Object.fromEntries(hashes)));
+  } catch {}
+}
+
+export async function getAllHashes(): Promise<Map<string, string>> {
+  return getStoredHashes();
+}
 
 export async function uploadItem(
   userId: string,
@@ -35,11 +69,19 @@ export async function saveProcessedItem(
     .select()
     .single();
   if (error) {
-    await supabase.storage.from("wardrobe").remove([path]); // clean up orphan file
+    await supabase.storage.from("wardrobe").remove([path]);
     throw error;
   }
+  const item = data as Item;
+  
+  try {
+    const file = new File([blob], "item.png", { type: "image/png" });
+    const hash = await computeImageHash(file);
+    saveHash(item.id, hash);
+  } catch {}
+
   notifyItemsUpdated();
-  return data as Item;
+  return item;
 }
 
 export async function listItems(): Promise<Item[]> {
@@ -55,5 +97,6 @@ export async function deleteItem(item: Item) {
   const { error } = await supabase.from("items").delete().eq("id", item.id);
   if (error) throw error;
   await supabase.storage.from("wardrobe").remove([item.image_path]);
+  removeHash(item.id);
   notifyItemsUpdated();
 }

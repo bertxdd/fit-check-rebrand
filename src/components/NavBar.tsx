@@ -28,6 +28,7 @@ export default function NavBar({ itemCount, onAdd }: Props) {
   const initials = name.slice(0, 1).toUpperCase();
   const activeStudio = location.pathname === "/fits" && !location.search.includes("saved");
   const activeSaved = location.pathname === "/fits" && location.search.includes("saved");
+  const activeStats = location.pathname === "/stats";
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -80,6 +81,7 @@ export default function NavBar({ itemCount, onAdd }: Props) {
           <Link className={`nav-link ${location.pathname === "/wardrobe" ? "active" : ""}`} to="/wardrobe">
             Wardrobe <span className="count-badge">{itemCount}</span>
           </Link>
+          <Link className={`nav-link ${activeStats ? "active" : ""}`} to="/stats">Stats</Link>
           <Link className={`nav-link ${activeStudio ? "active" : ""}`} to="/fits">Styling Studio</Link>
           <Link className={`nav-link ${activeSaved ? "active" : ""}`} to="/fits?saved=1">Saved Fits</Link>
         </div>

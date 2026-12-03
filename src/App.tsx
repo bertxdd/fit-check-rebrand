@@ -9,6 +9,7 @@ import Profile from "./pages/Profile";
 import About from "./pages/About";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
 import TermsOfService from "./pages/TermsOfService";
+import WardrobeStats from "./pages/WardrobeStats";
 
 export default function App() {
   return (
@@ -23,6 +24,7 @@ export default function App() {
             <Route element={<AppShell />}>
               <Route path="/" element={<Navigate to="/wardrobe" replace />} />
               <Route path="/wardrobe" element={<Wardrobe />} />
+              <Route path="/stats" element={<WardrobeStats />} />
               <Route path="/fits" element={<Fits />} />
               <Route path="/try-on" element={<Navigate to="/fits" replace />} />
               <Route path="/profile" element={<Profile />} />
