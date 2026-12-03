@@ -368,31 +368,20 @@ function clipPolygonY(poly: ClipVertex[], limit: number, keepAbove: boolean): Cl
 
 // ---------- Photo cutout: the wardrobe photo becomes the garment's texture ----------
 
-// Where one item (or one shoe of a pair) sits inside the cropped photo, in texture UV space.
-type PhotoRegion = {
-  u0: number;
-  u1: number;
-  vTop: number;
-  vBottom: number;
-  // pixel rectangle inside the crop (y from the top), used to build the row bands
-  px0: number;
-  px1: number;
-  py0: number;
-  py1: number;
-};
-
 type Cutout = {
   photo: import("three").CanvasTexture; // cropped photo, background transparent (premultiplied)
-  bands: import("three").CanvasTexture; // 2 x N strip: dominant colour per row, per foot
-  regions: PhotoRegion[]; // [left foot / whole item, right foot]
+  bands: import("three").CanvasTexture; // 1 x N strip: colour by height (sole/upper for shoes, flat otherwise)
+  pair: boolean; // the photo shows a pair (shoes/socks): both feet read from the same photo
 };
 
 const CUTOUT_MAX = 768; // longest side of the cutout canvas
-const SHOE_BAND_ROWS = 48; // vertical colour bands for shoes/socks (sole -> upper)
+const SHOE_BAND_ROWS = 48; // vertical colour bands for shoes
+const SOLE_HEIGHT = 0.2; // bottom share of a shoe that is sole
+const SHOE_VIEW_TILT = (35 * Math.PI) / 180; // shoe photos are shot from the front and above
 
 // Most common colour in a pixel rectangle: 16 levels per channel, the fullest bucket wins and
-// is averaged. A dark shirt with a white print stays dark; a grey shoe with a white sole is
-// grey on the upper rows and white on the sole rows.
+// is averaged. A dark shirt with a white print stays dark; a black shoe with a white sole is
+// black on the upper and white on the sole.
 const bucketCount = new Uint32Array(4096);
 const bucketSum = new Float64Array(4096 * 3);
 function dominantOf(
@@ -433,9 +422,10 @@ function dominantOf(
 // A pixel joins the background only if it is close to the background colour AND close to the
 // neighbour it is spreading from (the "step" limit), so a white sole is not eaten by a white backdrop.
 function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): Cutout | null {
-  const perFoot = category === "shoes" || category === "socks";
-  const maxDist = perFoot ? 18 : 44; // max colour distance from the background colour
-  const step = perFoot ? 5 : 14; // max colour jump between neighbouring pixels while spreading
+  const isFoot = category === "shoes" || category === "socks";
+  const isShoe = category === "shoes";
+  const maxDist = isFoot ? 18 : 44; // max colour distance from the background colour
+  const step = isFoot ? 5 : 14; // max colour jump between neighbouring pixels while spreading
 
   try {
     const image = texture.image as CanvasImageSource & { width: number; height: number };
@@ -493,18 +483,21 @@ function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): 
       if (y < h - 1) join(p, p + w);
     }
 
-    // Peel one layer of light halo pixels off the edge (not for shoes: it would shave the white sole).
-    if (!perFoot && hasBg) {
-      const fringe: number[] = [];
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const p = y * w + x;
-          if (mask[p]) continue;
-          const touches = (x > 0 && mask[p - 1]) || (x < w - 1 && mask[p + 1]) || (y > 0 && mask[p - w]) || (y < h - 1 && mask[p + w]);
-          if (touches && bgDist(p * 4) < maxDist * 1.7) fringe.push(p);
+    // Peel two layers of light halo pixels off the edge so no pale rim is stretched over the
+    // garment (not for shoes: it would shave the white sole).
+    if (!isFoot && hasBg) {
+      for (let pass = 0; pass < 2; pass++) {
+        const fringe: number[] = [];
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const p = y * w + x;
+            if (mask[p]) continue;
+            const touches = (x > 0 && mask[p - 1]) || (x < w - 1 && mask[p + 1]) || (y > 0 && mask[p - w]) || (y < h - 1 && mask[p + w]);
+            if (touches && bgDist(p * 4) < maxDist * 2.2) fringe.push(p);
+          }
         }
+        fringe.forEach((p) => { mask[p] = 1; });
       }
-      fringe.forEach((p) => { mask[p] = 1; });
     }
 
     // Apply the mask and measure the item's bounding box (ignoring stray single pixels).
@@ -530,43 +523,18 @@ function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): 
     const overall = dominantOf(px, w, x0, x1 + 1, y0, y1 + 1);
     if (!overall) return null;
 
-    // Cropped photo with transparent background.
-    ctx.putImageData(imageData, 0, 0);
+    // Decal canvas: filled in below with only the parts of the photo that are NOT plain fabric.
     const cropCanvas = document.createElement("canvas");
     cropCanvas.width = bw;
     cropCanvas.height = bh;
     const cropCtx = cropCanvas.getContext("2d");
     if (!cropCtx) return null;
-    cropCtx.drawImage(canvas, x0, y0, bw, bh, 0, 0, bw, bh);
 
-    // A rectangle of the crop (columns cx0..cx1), tightened to the rows that actually contain the item.
-    const toRegion = (cx0: number, cx1: number): PhotoRegion => {
-      let ry0 = bh;
-      let ry1 = -1;
-      for (let y = 0; y < bh; y++) {
-        let n = 0;
-        for (let x = cx0; x < cx1; x++) if (px[((y0 + y) * w + (x0 + x)) * 4 + 3] >= 128) n++;
-        if (n >= 2) { ry0 = Math.min(ry0, y); ry1 = Math.max(ry1, y); }
-      }
-      if (ry1 < 0) { ry0 = 0; ry1 = bh - 1; }
-      return {
-        u0: cx0 / bw,
-        u1: cx1 / bw,
-        vTop: 1 - ry0 / bh,
-        vBottom: 1 - (ry1 + 1) / bh,
-        px0: cx0,
-        px1: cx1,
-        py0: ry0,
-        py1: ry1 + 1,
-      };
-    };
-
-    // Shoes and socks usually come as a pair: find the gap (or the narrowest point) between the
-    // two and give each foot its own half of the photo. A single shoe is used for both feet.
-    let regions: PhotoRegion[] = [toRegion(0, bw), toRegion(0, bw)];
-    if (perFoot) {
+    // Is this a pair of shoes/socks? Yes if there is a gap or a narrow waist between two items,
+    // or if the crop is not long enough to be a single side-on shoe.
+    let pair = false;
+    if (isFoot) {
       const counts = colCount.slice(x0, x0 + bw);
-      let bestStart = -1;
       let bestLen = 0;
       let runStart = -1;
       for (let c = 0; c <= bw; c++) {
@@ -574,52 +542,101 @@ function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): 
         if (empty && runStart < 0) runStart = c;
         if (!empty && runStart >= 0) {
           const len = c - runStart;
-          if (runStart > 0 && c < bw && len > bestLen) { bestLen = len; bestStart = runStart; }
+          if (runStart > 0 && c < bw && len > bestLen) bestLen = len;
           runStart = -1;
         }
       }
-      let splitA = -1;
-      let splitB = -1;
-      if (bestLen >= Math.max(3, bw * 0.02)) {
-        splitA = bestStart;
-        splitB = bestStart + bestLen;
-      } else {
-        const lo = Math.floor(bw * 0.3);
-        const hi = Math.ceil(bw * 0.7);
-        let valley = lo;
-        for (let c = lo; c <= hi; c++) if (counts[c] < counts[valley]) valley = c;
-        const leftPeak = Math.max(...counts.slice(0, valley + 1));
-        const rightPeak = Math.max(...counts.slice(valley));
-        if (counts[valley] < 0.7 * Math.min(leftPeak, rightPeak)) { splitA = valley; splitB = valley; }
-      }
-      if (splitA >= 4 && bw - splitB >= 4) regions = [toRegion(0, splitA), toRegion(splitB, bw)];
+      let valleyDeep = false;
+      const lo = Math.floor(bw * 0.3);
+      const hi = Math.ceil(bw * 0.7);
+      let valley = lo;
+      for (let c = lo; c <= hi; c++) if (counts[c] < counts[valley]) valley = c;
+      const leftPeak = Math.max(...counts.slice(0, valley + 1));
+      const rightPeak = Math.max(...counts.slice(valley));
+      if (counts[valley] < 0.7 * Math.min(leftPeak, rightPeak)) valleyDeep = true;
+      pair = bestLen >= Math.max(3, bw * 0.02) || valleyDeep || bw / bh < 1.7;
     }
 
-    // Colour bands: what the item looks like from the sides and back, where the photo is not projected.
-    // Shoes/socks: one dominant colour per row, so the white sole stays a white sole all the way round.
+    // Colour by height, used wherever the photo is not projected (sides, back, under the sole).
+    // Shoes: the sole colour is read from the lowest rows of the photo, the upper from the rest.
     // Everything else: one flat dominant colour.
-    const bandRows = perFoot ? SHOE_BAND_ROWS : 2;
+    let upper = overall;
+    let sole = overall;
+    if (isShoe) {
+      const soleRows = Math.max(2, Math.round(bh * 0.12));
+      const lowSole = dominantOf(px, w, x0, x1 + 1, y1 + 1 - soleRows, y1 + 1);
+      const upperDom = dominantOf(px, w, x0, x1 + 1, y0, y0 + Math.max(2, Math.round(bh * 0.75)));
+      if (upperDom) upper = upperDom;
+      sole = lowSole && Math.hypot(lowSole[0] - upper[0], lowSole[1] - upper[1], lowSole[2] - upper[2]) > 45 ? lowSole : upper;
+    }
+    const bandRows = isShoe ? SHOE_BAND_ROWS : 2;
     const bandCanvas = document.createElement("canvas");
-    bandCanvas.width = 2;
+    bandCanvas.width = 1;
     bandCanvas.height = bandRows;
     const bandCtx = bandCanvas.getContext("2d");
     if (!bandCtx) return null;
-    for (let s = 0; s < 2; s++) {
-      const region = regions[s];
-      let previous: [number, number, number] = overall;
-      for (let r = 0; r < bandRows; r++) {
-        let color = overall;
-        if (perFoot) {
-          const span = region.py1 - region.py0;
-          const ya = region.py0 + Math.floor((span * r) / bandRows);
-          const yb = Math.max(ya + 1, region.py0 + Math.floor((span * (r + 1)) / bandRows));
-          color = dominantOf(px, w, x0 + region.px0, x0 + region.px1, y0 + ya, y0 + yb) ?? previous;
-          previous = color;
+    const soften = (c: [number, number, number]): [number, number, number] => {
+      const m = Math.max(c[0], c[1], c[2]);
+      return m > 222 ? [(c[0] * 222) / m, (c[1] * 222) / m, (c[2] * 222) / m] : c;
+    };
+    for (let r = 0; r < bandRows; r++) {
+      const heightFraction = 1 - (r + 0.5) / bandRows; // canvas row 0 = top of the item
+      const color = soften(isShoe ? (heightFraction < SOLE_HEIGHT ? sole : upper) : overall);
+      bandCtx.fillStyle = `rgb(${Math.round(color[0])},${Math.round(color[1])},${Math.round(color[2])})`;
+      bandCtx.fillRect(0, r, 1, 1);
+    }
+
+    // Print / detail extraction. The fabric itself is rendered as a plain material (so sleeves,
+    // sides and back look like cloth, not like a stretched photo). Only pixels that clearly differ
+    // from the fabric colour (prints, logos, stripes, laces, stitching) go into the decal, with
+    // the fabric colour un-mixed out of anti-aliased edges so white print stays white.
+    // The silhouette edge, the photo's halo and the inside of the collar are left out.
+    const refs: [number, number, number][] = isShoe ? [upper, sole] : [overall];
+    const fadeFrom = isFoot ? 38 : 55; // colour distance where a pixel starts to count as print
+    const fadeTo = isFoot ? 85 : 115; // ...and where it is fully print
+    const edgePx = isFoot ? 1 : 4;
+    const isTop = category === "tshirt" || category === "sweater" || category === "hoodie" || category === "jacket";
+    const skipRows = isTop ? Math.round(bh * 0.04) : 0;
+    let inner = Uint8Array.from(mask); // 1 = background or too close to the edge
+    for (let pass = 0; pass < edgePx; pass++) {
+      const next = Uint8Array.from(inner);
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const p = y * w + x;
+          if (!inner[p] && (inner[p - 1] || inner[p + 1] || inner[p - w] || inner[p + w])) next[p] = 1;
         }
-        bandCtx.fillStyle = `rgb(${Math.round(color[0])},${Math.round(color[1])},${Math.round(color[2])})`;
-        bandCtx.fillRect(s, r, 1, 1);
+      }
+      inner = next;
+    }
+    const decal = cropCtx.createImageData(bw, bh);
+    for (let y = skipRows; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const p = (y0 + y) * w + (x0 + x);
+        if (inner[p]) continue;
+        const i = p * 4;
+        let ref = refs[0];
+        let dev = Infinity;
+        for (const candidate of refs) {
+          // Folds and shadows in the photo only make the fabric darker or lighter, they don't change
+          // its hue. Let the fabric colour scale (0.6x to 1.05x) before measuring the difference,
+          // so a grey crease on a white shirt is not mistaken for print, but black text still is.
+          const rr = candidate[0] * candidate[0] + candidate[1] * candidate[1] + candidate[2] * candidate[2];
+          const k = rr > 1 ? clamp((px[i] * candidate[0] + px[i + 1] * candidate[1] + px[i + 2] * candidate[2]) / rr, 0.6, 1.05) : 1;
+          const scaled: [number, number, number] = [candidate[0] * k, candidate[1] * k, candidate[2] * k];
+          const d = Math.hypot(px[i] - scaled[0], px[i + 1] - scaled[1], px[i + 2] - scaled[2]);
+          if (d < dev) { dev = d; ref = scaled; }
+        }
+        const t = clamp((dev - fadeFrom) / (fadeTo - fadeFrom), 0, 1);
+        const alpha = t * t * (3 - 2 * t);
+        if (alpha < 0.02) continue;
+        const o = (y * bw + x) * 4;
+        decal.data[o] = clamp((px[i] - ref[0] * (1 - alpha)) / alpha, 0, 255);
+        decal.data[o + 1] = clamp((px[i + 1] - ref[1] * (1 - alpha)) / alpha, 0, 255);
+        decal.data[o + 2] = clamp((px[i + 2] - ref[2] * (1 - alpha)) / alpha, 0, 255);
+        decal.data[o + 3] = Math.round(alpha * 255);
       }
     }
+    cropCtx.putImageData(decal, 0, 0);
 
     const photo = new THREE.CanvasTexture(cropCanvas);
     photo.colorSpace = THREE.SRGBColorSpace;
@@ -634,7 +651,7 @@ function buildCutout(THREE: ThreeModule, texture: Texture, category: Category): 
     bands.magFilter = THREE.LinearFilter;
     bands.needsUpdate = true;
 
-    return { photo, bands, regions };
+    return { photo, bands, pair };
   } catch {
     return null; // tainted canvas: the caller falls back to a flat colour
   }
@@ -658,6 +675,44 @@ function disposePhotoTexture(texture: Texture) {
   texture.dispose();
 }
 
+// The source mesh has split vertices (UV seams, part borders) that share a position but not a
+// normal. Pushing each one out along its own normal opens thin cracks that show the mannequin
+// through the garment. Averaging the normals of vertices at the same position closes them.
+// Result is in mannequin space and cached per mesh.
+function getWeldedNormals(
+  THREE: ThreeModule,
+  mesh: import("three").Mesh,
+  matrix: import("three").Matrix4,
+  normalMatrix: import("three").Matrix3,
+): Float32Array {
+  const cached = mesh.userData.weldedNormals as Float32Array | undefined;
+  const pos = mesh.geometry.attributes.position;
+  if (cached && cached.length === pos.count * 3) return cached;
+  const nor = mesh.geometry.attributes.normal;
+  const sums = new Map<string, import("three").Vector3>();
+  const keys: string[] = new Array(pos.count);
+  const p = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    p.fromBufferAttribute(pos, i).applyMatrix4(matrix);
+    n.fromBufferAttribute(nor, i).applyMatrix3(normalMatrix).normalize();
+    const key = `${Math.round(p.x * 2000)},${Math.round(p.y * 2000)},${Math.round(p.z * 2000)}`;
+    keys[i] = key;
+    const sum = sums.get(key);
+    if (sum) sum.add(n);
+    else sums.set(key, n.clone());
+  }
+  const out = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const s = sums.get(keys[i])!.clone().normalize();
+    out[i * 3] = s.x;
+    out[i * 3 + 1] = s.y;
+    out[i * 3 + 2] = s.z;
+  }
+  mesh.userData.weldedNormals = out;
+  return out;
+}
+
 // ---------- The garment ----------
 
 function addClothing(
@@ -676,7 +731,7 @@ function addClothing(
   if (!spec) return;
   if (import.meta.env.DEV) console.debug("[garment]", category, analysis, spec);
 
-  const perFoot = category === "shoes" || category === "socks";
+  const isFoot = category === "shoes" || category === "socks";
   const cutout = getCutout(THREE, texture, category);
 
   const size = bounds.getSize(new THREE.Vector3());
@@ -692,10 +747,18 @@ function addClothing(
   const normals: number[] = [];
   const sides: number[] = []; // per vertex: 0 = left foot / whole garment, 1 = right foot
   let side = 0;
+  // Shoes: a thicker sole that sticks out a little past a slimmer upper, instead of one fat shell.
+  const soleTop = yAt(spec.minY) + (yAt(spec.maxY) - yAt(spec.minY)) * SOLE_HEIGHT;
+  const offsetAt = (y: number) => {
+    if (category !== "shoes") return offset;
+    const t = clamp((y - (soleTop - 0.004)) / 0.008, 0, 1);
+    const upperPart = t * t * (3 - 2 * t); // 0 on the sole, 1 on the upper
+    return size.y * (0.0155 - 0.0055 * upperPart);
+  };
   const emit = (poly: ClipVertex[]) => {
     for (let k = 1; k < poly.length - 1; k++) {
       [poly[0], poly[k], poly[k + 1]].forEach((v) => {
-        const p = v.p.clone().addScaledVector(v.n, offset);
+        const p = v.p.clone().addScaledVector(v.n, offsetAt(v.p.y));
         positions.push(p.x, p.y, p.z);
         normals.push(v.n.x, v.n.y, v.n.z);
         sides.push(side);
@@ -710,7 +773,7 @@ function addClothing(
     const geometry = mesh.geometry;
     const pos = geometry.attributes.position;
     if (!geometry.attributes.normal) geometry.computeVertexNormals();
-    const nor = geometry.attributes.normal;
+    const welded = getWeldedNormals(THREE, mesh, matrix, normalMatrix);
     const index = geometry.index;
     const triangles = (index ? index.count : pos.count) / 3;
 
@@ -720,7 +783,7 @@ function addClothing(
         const i = index ? index.getX(t * 3 + k) : t * 3 + k;
         poly.push({
           p: new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(matrix),
-          n: new THREE.Vector3().fromBufferAttribute(nor, i).applyMatrix3(normalMatrix).normalize(),
+          n: new THREE.Vector3(welded[i * 3], welded[i * 3 + 1], welded[i * 3 + 2]),
         });
       }
 
@@ -737,7 +800,7 @@ function addClothing(
       clipped = clipPolygonY(clipped, hi, false);
       if (clipped.length < 3) continue;
 
-      side = perFoot && cx >= center.x ? 1 : 0;
+      side = isFoot && cx >= center.x ? 1 : 0;
       emit(clipped);
     }
   });
@@ -750,36 +813,39 @@ function addClothing(
 
   let material: import("three").MeshStandardMaterial;
   if (cutout) {
-    // Projection mapping: each vertex looks up the photo by where it stands on the mannequin
-    // (x across, y up), so the print lands where it sits on the real garment.
-    // Shoes: each foot reads its own shoe from the photo, rows of the photo map to rows of the shoe.
-    const ext = [
-      { minX: Infinity, maxX: -Infinity },
-      { minX: Infinity, maxX: -Infinity },
-    ];
-    let minY = Infinity;
-    let maxY = -Infinity;
+    // Projection mapping: each vertex looks up the photo by where it stands on the mannequin,
+    // seen from the same angle the photo was taken from.
+    //  - clothes: straight from the front (x across, y up)
+    //  - shoes: from the front and above (like a product shot), so laces and toe box line up
+    // A pair photo is stretched across both feet together, so the left foot reads the left shoe.
+    const tilt = category === "shoes" ? SHOE_VIEW_TILT : 0;
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+    const groupOf = (i: number) => (cutout.pair ? 0 : sides[i]);
+    const ext = [0, 1].map(() => ({
+      minX: Infinity, maxX: -Infinity, minV: Infinity, maxV: -Infinity, minY: Infinity, maxY: -Infinity,
+    }));
+    const screenV = (i: number) => positions[i * 3 + 1] * cosT - positions[i * 3 + 2] * sinT;
     for (let i = 0; i < vertexCount; i++) {
+      const e = ext[groupOf(i)];
       const x = positions[i * 3];
       const y = positions[i * 3 + 1];
-      const e = ext[sides[i]];
+      const v = screenV(i);
       if (x < e.minX) e.minX = x;
       if (x > e.maxX) e.maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
+      if (v < e.minV) e.minV = v;
+      if (v > e.maxV) e.maxV = v;
+      if (y < e.minY) e.minY = y;
+      if (y > e.maxY) e.maxY = y;
     }
     const projUv = new Float32Array(vertexCount * 2);
     const bandUv = new Float32Array(vertexCount * 2);
     for (let i = 0; i < vertexCount; i++) {
-      const s = sides[i];
-      const region = cutout.regions[s] ?? cutout.regions[0];
-      const e = ext[s];
-      const tx = (positions[i * 3] - e.minX) / Math.max(e.maxX - e.minX, 1e-6);
-      const ty = (positions[i * 3 + 1] - minY) / Math.max(maxY - minY, 1e-6);
-      projUv[i * 2] = region.u0 + tx * (region.u1 - region.u0);
-      projUv[i * 2 + 1] = region.vBottom + ty * (region.vTop - region.vBottom);
-      bandUv[i * 2] = 0.25 + 0.5 * s; // texel centre of the 2-wide band strip
-      bandUv[i * 2 + 1] = ty; // canvas row 0 (top of the item) is v = 1 after the texture flip
+      const e = ext[groupOf(i)];
+      projUv[i * 2] = (positions[i * 3] - e.minX) / Math.max(e.maxX - e.minX, 1e-6);
+      projUv[i * 2 + 1] = (screenV(i) - e.minV) / Math.max(e.maxV - e.minV, 1e-6);
+      bandUv[i * 2] = 0.5;
+      bandUv[i * 2 + 1] = (positions[i * 3 + 1] - e.minY) / Math.max(e.maxY - e.minY, 1e-6);
     }
     geometry.setAttribute("projUv", new THREE.BufferAttribute(projUv, 2));
     geometry.setAttribute("bandUv", new THREE.BufferAttribute(bandUv, 2));
@@ -795,14 +861,15 @@ function addClothing(
     material.onBeforeCompile = (shader) => {
       shader.uniforms.photoMap = { value: cutout.photo };
       shader.uniforms.bandMap = { value: cutout.bands };
+      shader.uniforms.projDir = { value: new THREE.Vector3(0, sinT, cosT) };
       shader.vertexShader = shader.vertexShader
         .replace(
           "#include <common>",
-          "#include <common>\nattribute vec2 projUv;\nattribute vec2 bandUv;\nvarying vec2 vProjUv;\nvarying vec2 vBandUv;\nvarying float vFacing;",
+          "#include <common>\nuniform vec3 projDir;\nattribute vec2 projUv;\nattribute vec2 bandUv;\nvarying vec2 vProjUv;\nvarying vec2 vBandUv;\nvarying float vFacing;",
         )
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvProjUv = projUv;\nvBandUv = bandUv;\nvFacing = normal.z;",
+          "#include <begin_vertex>\nvProjUv = projUv;\nvBandUv = bandUv;\nvFacing = dot(normal, projDir);",
         );
       shader.fragmentShader = shader.fragmentShader
         .replace(
@@ -812,13 +879,15 @@ function addClothing(
         .replace(
           "#include <map_fragment>",
           `
-          // Sides and back: plain colour taken from the photo (flat, or per-row for shoes).
+          // Fabric: plain colour read from the photo (flat for clothes, sole/upper by height for shoes).
           vec3 baseColor = texture2D(bandMap, vBandUv).rgb;
-          // Front-facing surfaces: the cut-out photo itself (premultiplied alpha).
-          vec4 photo = texture2D(photoMap, vProjUv);
+          // Print / detail decal, only on surfaces facing the photo's viewpoint.
+          vec4 decal = texture2D(photoMap, vProjUv);
+          // The decal is stored premultiplied and sRGB encoded: undo that to get its true colour.
+          vec3 decalColor = min(pow(pow(decal.rgb, vec3(1.0 / 2.2)) / max(decal.a, 0.0001), vec3(2.2)), vec3(1.0));
           float inside = step(0.0, vProjUv.x) * step(vProjUv.x, 1.0) * step(0.0, vProjUv.y) * step(vProjUv.y, 1.0);
-          float facing = smoothstep(0.05, 0.45, vFacing) * inside;
-          diffuseColor.rgb = baseColor * (1.0 - photo.a * facing) + photo.rgb * facing;
+          float facing = smoothstep(0.2, 0.6, vFacing) * inside;
+          diffuseColor.rgb = mix(baseColor, decalColor, decal.a * facing);
           `,
         );
     };

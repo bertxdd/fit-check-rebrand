@@ -829,7 +829,7 @@ a {
 
 .flatlay-stage {
   position: relative;
-  height: 440px;
+  height: 480px;
   overflow: hidden;
   background-color: #faf9f6;
   background-image:
@@ -845,6 +845,7 @@ a {
   height: 100%;
   position: relative;
   touch-action: none;
+  container-type: size;
 }
 .flatlay-grid {
   position: absolute;
