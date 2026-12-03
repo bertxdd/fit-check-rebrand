@@ -1,70 +1,21 @@
-import { useMemo } from "react";
+import { useMemo, useState, useEffect } from "react";
 import { useItems } from "../hooks/useItems";
 import { CATEGORIES, type Category } from "../lib/categories";
 import { LABELS } from "../lib/labels";
 import { imageUrl } from "../lib/supabase";
-import type { Item } from "../lib/types";
-
-const COLOR_BUCKETS: Record<string, { label: string; range: [number, number, number, number] }> = {
-  "White": { label: "White", range: [200, 255, 200, 255] },
-  "Black": { label: "Black", range: [0, 50, 0, 50] },
-  "Gray": { label: "Gray", range: [50, 200, 50, 200] },
-  "Red": { label: "Red", range: [150, 255, 0, 100] },
-  "Pink": { label: "Pink", range: [200, 255, 150, 255] },
-  "Orange": { label: "Orange", range: [200, 255, 100, 200] },
-  "Yellow": { label: "Yellow", range: [200, 255, 200, 255] },
-  "Green": { label: "Green", range: [0, 150, 100, 255] },
-  "Blue": { label: "Blue", range: [0, 100, 150, 255] },
-  "Purple": { label: "Purple", range: [100, 200, 0, 150] },
-  "Brown": { label: "Brown", range: [100, 200, 50, 150] },
-  "Beige": { label: "Beige", range: [180, 240, 150, 220] },
-  "Navy": { label: "Navy", range: [0, 50, 0, 100] },
-};
-
-function getDominantColor(data: Uint8ClampedArray): string {
-  const counts: Record<string, number> = {};
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const a = data[i + 3];
-    if (a < 128) continue;
-    let matched = "Other";
-    for (const [name, bucket] of Object.entries(COLOR_BUCKETS)) {
-      const [rmin, rmax, gmin, gmax] = bucket.range;
-      if (r >= rmin && r <= rmax && g >= gmin && g <= gmax) {
-        matched = name;
-        break;
-      }
-    }
-    counts[matched] = (counts[matched] || 0) + 1;
-  }
-  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || "Unknown";
-}
-
-async function analyzeItemColor(item: Item): Promise<string> {
-  try {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.src = imageUrl(item.image_path);
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = reject;
-      setTimeout(reject, 5000);
-    });
-    const canvas = document.createElement("canvas");
-    canvas.width = 50;
-    canvas.height = 50;
-    const ctx = canvas.getContext("2d")!;
-    ctx.drawImage(img, 0, 0, 50, 50);
-    const imageData = ctx.getImageData(0, 0, 50, 50);
-    return getDominantColor(imageData.data);
-  } catch {
-    return "Unknown";
-  }
-}
+import { getAllPalettes, savePalette } from "../lib/items";
+import { findMatchingItems, extractPalette, type ColorPalette, type PaletteColor } from "../lib/perceptualHash";
 
 export default function WardrobeStats() {
-  const { items, loading, reload } = useItems();
+  const { items, loading } = useItems();
+  const [palettes, setPalettes] = useState<Map<string, ColorPalette>>(new Map());
+  const [analyzing, setAnalyzing] = useState(false);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [matches, setMatches] = useState<{ id: string; matchScore: number; matchingColors: PaletteColor[] }[]>([]);
+
+  useEffect(() => {
+    getAllPalettes().then(setPalettes);
+  }, []);
 
   const stats = useMemo(() => {
     const byCategory = CATEGORIES.reduce((acc, cat) => ({ ...acc, [cat]: 0 }), {} as Record<Category, number>);
@@ -72,10 +23,16 @@ export default function WardrobeStats() {
 
     items.forEach((item) => {
       byCategory[item.category]++;
+      const palette = palettes.get(item.id);
+      if (palette) {
+        palette.colors.forEach(c => {
+          colorCounts[c.name] = (colorCounts[c.name] || 0) + c.percentage;
+        });
+      }
     });
 
     return { byCategory, total: items.length, colorCounts };
-  }, [items]);
+  }, [items, palettes]);
 
   const categoryGaps = useMemo(() =>
     CATEGORIES.filter((cat) => stats.byCategory[cat] === 0).map((cat) => LABELS[cat]),
@@ -83,8 +40,56 @@ export default function WardrobeStats() {
 
   const mostWornColors = useMemo(() => {
     const sorted = Object.entries(stats.colorCounts).sort((a, b) => b[1] - a[1]);
-    return sorted.slice(0, 5);
+    return sorted.slice(0, 8);
   }, [stats.colorCounts]);
+
+  const handleAnalyzeColors = async () => {
+    setAnalyzing(true);
+    try {
+      for (const item of items) {
+        if (!palettes.has(item.id)) {
+          const img = new Image();
+          img.crossOrigin = "anonymous";
+          img.src = imageUrl(item.image_path);
+          await new Promise<void>((resolve, reject) => {
+            img.onload = () => resolve();
+            img.onerror = reject;
+            setTimeout(reject, 5000);
+          });
+          const canvas = document.createElement("canvas");
+          const maxDim = 150;
+          const scale = Math.min(maxDim / img.width, maxDim / img.height);
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
+          const ctx = canvas.getContext("2d")!;
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          
+          const file = await fetch(imageUrl(item.image_path)).then(r => r.blob()).then(b => new File([b], "item.png"));
+          const palette = await extractPalette(file);
+          savePalette(item.id, palette);
+          setPalettes(prev => new Map(prev).set(item.id, palette));
+        }
+      }
+      setMatches([]);
+      setSelectedItemId(null);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleItemSelect = (itemId: string) => {
+    setSelectedItemId(itemId);
+    const targetPalette = palettes.get(itemId);
+    if (targetPalette) {
+      const itemsWithPalettes = items
+        .filter(i => palettes.has(i.id))
+        .map(i => ({ id: i.id, palette: palettes.get(i.id)! }));
+      const found = findMatchingItems(itemsWithPalettes, targetPalette, 4);
+      setMatches(found);
+    } else {
+      setMatches([]);
+    }
+  };
 
   return (
     <section className="stats-page">
@@ -145,30 +150,95 @@ export default function WardrobeStats() {
           )}
 
           <div className="stats-section">
-            <h2 className="section-title">Most Worn Colors</h2>
-            <p className="section-desc">Based on automatic color analysis of your uploaded images.</p>
-            <button className="btn-secondary analyze-colors" onClick={async () => {
-              const colors: Record<string, number> = {};
-              for (const item of items) {
-                const color = await analyzeItemColor(item);
-                colors[color] = (colors[color] || 0) + 1;
-              }
-              alert("Color analysis complete! Refresh to see results.");
-              reload();
-            }}>
-              Analyze Colors
-            </button>
+            <div className="section-header">
+              <h2 className="section-title">Color Palettes</h2>
+              <button className="btn-secondary analyze-colors" onClick={handleAnalyzeColors} disabled={analyzing}>
+                {analyzing ? "Analyzing…" : "Extract Palettes"}
+              </button>
+            </div>
+            <p className="section-desc">Click a piece to see matching items based on color harmony.</p>
+            
+            {items.length > 0 ? (
+              <div className="palettes-grid">
+                {items.map((item) => {
+                  const palette = palettes.get(item.id);
+                  return (
+                    <article key={item.id} className={`palette-card ${selectedItemId === item.id ? "selected" : ""}`} onClick={() => handleItemSelect(item.id)}>
+                      <div className="palette-preview">
+                        <img src={imageUrl(item.image_path)} alt={item.label} loading="lazy" />
+                      </div>
+                      <div className="palette-info">
+                        <h3 className="palette-title">{item.label}</h3>
+                        <span className="palette-category">{LABELS[item.category]}</span>
+                        {palette && (
+                          <div className="palette-colors">
+                            {palette.colors.map((c) => (
+                              <span key={c.hex} className="palette-swatch" style={{ background: c.hex }} title={`${c.name} (${c.percentage}%)`} />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="no-colors">Add items to your wardrobe to see color palettes.</p>
+            )}
+          </div>
+
+          {selectedItemId && matches.length > 0 && (
+            <div className="stats-section">
+              <h2 className="section-title">Suggested Matches</h2>
+              <p className="section-desc">Items that harmonize with the selected piece's color palette.</p>
+              <div className="matches-grid">
+                {matches.map((match) => {
+                  const item = items.find(i => i.id === match.id);
+                  const matchPalette = palettes.get(match.id);
+                  return (
+                    <article key={match.id} className="match-card">
+                      <div className="match-preview">
+                        <img src={imageUrl(item!.image_path)} alt={item!.label} loading="lazy" />
+                      </div>
+                      <div className="match-info">
+                        <h3 className="match-title">{item!.label}</h3>
+                        <span className="match-category">{LABELS[item!.category]}</span>
+                        <div className="match-score">Match: {Math.round(match.matchScore)}%</div>
+                        {matchPalette && (
+                          <div className="match-colors">
+                            {match.matchingColors.slice(0, 3).map((c) => (
+                              <span key={c.hex} className="match-swatch" style={{ background: c.hex }} title={c.name} />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {selectedItemId && matches.length === 0 && palettes.has(selectedItemId) && (
+            <div className="stats-section">
+              <h2 className="section-title">Suggested Matches</h2>
+              <p className="no-matches">No strong color matches found. Try adding more pieces!</p>
+            </div>
+          )}
+
+          <div className="stats-section">
+            <h2 className="section-title">Wardrobe Color Distribution</h2>
             {mostWornColors.length > 0 ? (
               <div className="colors-grid">
                 {mostWornColors.map(([color, count]) => (
                   <div key={color} className="color-pill">
                     <span className="color-swatch" style={{ background: color.toLowerCase() }} />
-                    <span>{color}: {count}</span>
+                    <span>{color}: {Math.round(count)}%</span>
                   </div>
                 ))}
               </div>
             ) : (
-              <p className="no-colors">Click "Analyze Colors" to detect dominant colors in your wardrobe.</p>
+              <p className="no-colors">Click "Extract Palettes" to analyze colors in your wardrobe.</p>
             )}
           </div>
         </>

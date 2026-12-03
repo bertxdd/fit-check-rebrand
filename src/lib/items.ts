@@ -2,11 +2,12 @@ import { supabase } from "./supabase";
 import { downscale } from "./image";
 import { removeBg } from "./removeBg";
 import { notifyItemsUpdated } from "./events";
-import { computeImageHash } from "./perceptualHash";
+import { computeImageHash, extractPalette, type ColorPalette } from "./perceptualHash";
 import type { Category } from "./categories";
 import type { Item } from "./types";
 
 const HASH_STORAGE_KEY = "fitcheck-item-hashes";
+const PALETTE_STORAGE_KEY = "fitcheck-item-palettes";
 
 function getStoredHashes(): Map<string, string> {
   try {
@@ -35,8 +36,39 @@ function removeHash(itemId: string) {
   } catch {}
 }
 
+function getStoredPalettes(): Map<string, ColorPalette> {
+  try {
+    const stored = localStorage.getItem(PALETTE_STORAGE_KEY);
+    if (stored) {
+      const obj = JSON.parse(stored);
+      return new Map(Object.entries(obj));
+    }
+  } catch {}
+  return new Map();
+}
+
+export function savePalette(itemId: string, palette: ColorPalette) {
+  const palettes = getStoredPalettes();
+  palettes.set(itemId, palette);
+  try {
+    localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(Object.fromEntries(palettes)));
+  } catch {}
+}
+
+function removePalette(itemId: string) {
+  const palettes = getStoredPalettes();
+  palettes.delete(itemId);
+  try {
+    localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(Object.fromEntries(palettes)));
+  } catch {}
+}
+
 export async function getAllHashes(): Promise<Map<string, string>> {
   return getStoredHashes();
+}
+
+export async function getAllPalettes(): Promise<Map<string, ColorPalette>> {
+  return getStoredPalettes();
 }
 
 export async function uploadItem(
@@ -76,8 +108,12 @@ export async function saveProcessedItem(
   
   try {
     const file = new File([blob], "item.png", { type: "image/png" });
-    const hash = await computeImageHash(file);
+    const [hash, palette] = await Promise.all([
+      computeImageHash(file),
+      extractPalette(file),
+    ]);
     saveHash(item.id, hash);
+    savePalette(item.id, palette);
   } catch {}
 
   notifyItemsUpdated();
@@ -98,5 +134,6 @@ export async function deleteItem(item: Item) {
   if (error) throw error;
   await supabase.storage.from("wardrobe").remove([item.image_path]);
   removeHash(item.id);
+  removePalette(item.id);
   notifyItemsUpdated();
 }
