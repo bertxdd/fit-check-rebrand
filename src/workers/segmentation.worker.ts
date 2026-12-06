@@ -2,10 +2,10 @@ import {
   AutoModel,
   AutoProcessor,
   env,
-  pipeline,
   RawImage,
   type PreTrainedModel,
   type Processor,
+  type Tensor,
 } from "@huggingface/transformers";
 
 type WorkerRequest =
@@ -73,45 +73,16 @@ async function detectDevice(): Promise<"webgpu" | "wasm"> {
 
 async function createRunner(): Promise<SegmentationRunner> {
   const preferredDevice = await detectDevice();
-  const attempts: Array<{ device: "webgpu" | "wasm"; dtype: "fp16" | "q8" | "fp32" }> =
+  const attempts: Array<{ device: "webgpu" | "wasm"; dtype: "fp16" | "q8" }> =
     preferredDevice === "webgpu"
       ? [
           { device: "webgpu", dtype: "fp16" },
-          { device: "webgpu", dtype: "q8" },
           { device: "wasm", dtype: "q8" },
         ]
-      : [
-          { device: "wasm", dtype: "q8" },
-          { device: "wasm", dtype: "fp32" },
-        ];
+      : [{ device: "wasm", dtype: "q8" }];
 
   let lastError: unknown = null;
 
-  // Primary: briaai/RMBG-1.4 works directly with pipeline("background-removal").
-  for (const { device, dtype } of attempts) {
-    try {
-      const segmenter = await pipeline("background-removal", "briaai/RMBG-1.4", {
-        device,
-        dtype,
-      });
-      console.info(`[SegmentationWorker] Model loaded (${device}, briaai/RMBG-1.4, ${dtype})`);
-      return async (input: RawImage) => {
-        let output = await segmenter(input);
-        if (output.width !== input.width || output.height !== input.height) {
-          output = await output.resize(input.width, input.height);
-        }
-        return extractAlphaMask(output);
-      };
-    } catch (error: unknown) {
-      lastError = error;
-      console.warn(
-        `[SegmentationWorker] briaai/RMBG-1.4 (${device}/${dtype}) failed:`,
-        error,
-      );
-    }
-  }
-
-  // Secondary fallback: Xenova/modnet via AutoModel + AutoProcessor.
   for (const { device, dtype } of attempts) {
     try {
       const [model, processor]: [PreTrainedModel, Processor] = await Promise.all([
@@ -121,13 +92,23 @@ async function createRunner(): Promise<SegmentationRunner> {
       console.info(`[SegmentationWorker] Model loaded (${device}, Xenova/modnet, ${dtype})`);
       return async (input: RawImage) => {
         const inputs = await processor(input);
-        const outputs = (await model(inputs)) as Record<
+        const outputs = (await model({ input: inputs.pixel_values })) as Record<
           string,
-          { [index: number]: import("@huggingface/transformers").Tensor }
+          Tensor | Tensor[]
         >;
-        const firstKey = Object.keys(outputs)[0];
-        const tensor = outputs[firstKey][0];
-        const maskTensor = tensor.mul(255).to("uint8");
+        const modelOutput = outputs.output ?? Object.values(outputs)[0];
+        const tensor = Array.isArray(modelOutput) ? modelOutput[0] : modelOutput;
+        if (!tensor) {
+          throw new Error("MODNet returned no output tensor.");
+        }
+
+        const batchedTensor =
+          tensor.dims.length === 4
+            ? tensor.squeeze(0)
+            : tensor.dims.length === 2
+              ? tensor.unsqueeze(0)
+              : tensor;
+        const maskTensor = batchedTensor.clamp(0, 1).mul(255).to("uint8");
         const maskImg = await RawImage.fromTensor(maskTensor).resize(input.width, input.height);
         return extractAlphaMask(maskImg);
       };

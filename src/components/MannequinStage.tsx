@@ -1903,7 +1903,7 @@ export default function MannequinStage({
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.12;
         renderer.shadowMap.enabled = true;
-        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.shadowMap.type = THREE.PCFShadowMap;
 
         const controls = new controlsModule.OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
