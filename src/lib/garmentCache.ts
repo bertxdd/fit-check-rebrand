@@ -30,7 +30,7 @@ export type GarmentCacheEntry = {
 
 type SerializedGarmentCacheRecord = {
   key: string;
-  version: number;
+  version: string;
   width: number;
   height: number;
   data: Uint8ClampedArray;
@@ -41,7 +41,8 @@ type SerializedGarmentCacheRecord = {
   updatedAt: number;
 };
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = "v2";
+const DB_VERSION = 2;
 const DB_NAME = "fit-check-garment-cache";
 const STORE_NAME = "cutouts";
 const MAX_L1_ENTRIES = 64;
@@ -56,7 +57,7 @@ function openCacheDb(): Promise<IDBDatabase | null> {
 
   dbPromise = new Promise((resolve) => {
     try {
-      const request = indexedDB.open(DB_NAME, CACHE_VERSION);
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -77,7 +78,7 @@ function openCacheDb(): Promise<IDBDatabase | null> {
  * Deterministic fast FNV-1a 64-bit hex hash of an image source string + category.
  */
 export function hashGarmentSource(source: string, category: Category): string {
-  const input = `v${CACHE_VERSION}:${category}:${source}`;
+  const input = `${CACHE_VERSION}:${category}:${source}`;
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < input.length; i++) {

@@ -18,7 +18,7 @@ Whatever item the user picks in the wardrobe (a t-shirt, jersey, pants, shoes), 
 | v1 | Projected the **whole photo** onto the body | Print appeared, but folds, edge halo and collar were stretched over sleeves and shoulders. |
 | v2 | Welded normals, cleaner cutout edge, tilted shoe projection | Closed cracks along shoulder seams. Shoes were still a stretched picture. |
 | v3 | Fabric and print separated in RGB | Sleeves, sides and back looked like cloth, but all-over patterns collapsed to one colour and pastel prints on white could fade. |
-| **v4 (current)** | **AI segmentation + Oklab separation + all-over wrap + shoe templates + L1/L2 cache + micro-weave + 60fps shader clipping** | Off-thread `Xenova/modnet` cutouts (with flood-fill fallback), perceptual Oklab print detection, automatic `decal` vs `allover` wrapping, 5-mesh shoe templates, instant cache hits, woven cloth micro-normals, and 60fps slider updates. |
+| **v4 (current)** | **AI segmentation + Oklab separation + all-over wrap + shoe templates + L1/L2 cache + micro-weave + 60fps shader clipping** | Off-thread `briaai/RMBG-1.4` / `Xenova/modnet` cutouts (pre-warmed on mount, flood-fill fallback), perceptual Oklab print detection (with adaptive white-garment thresholds), sleeveless shoulder-vs-chest detection, linear-space `DataTexture` shading, automatic `decal` vs `allover` wrapping, 5-mesh shoe templates, instant cache hits, woven cloth micro-normals, and 60fps slider updates. |
 
 ---
 
@@ -52,24 +52,32 @@ addClothing()  ◄────────────────┘
 
 ### 3.1 Background removal (`segmentation.worker.ts` + `buildCutout`)
 
-- `src/workers/segmentation.worker.ts` lazily loads `@huggingface/transformers` (`Xenova/modnet`, FP16 on WebGPU or quantized `q8` on WASM) off the main thread.
+- `src/workers/segmentation.worker.ts` loads `@huggingface/transformers` off the main thread, preferring `pipeline("background-removal", "briaai/RMBG-1.4")` (WebGPU `fp16` / `q8`, or WASM `q8`) with `Xenova/modnet` (`AutoModel` + `AutoProcessor`) as a secondary model fallback. It logs `[SegmentationWorker] Model loaded (<device>, ...)` on success or warnings on error.
+- On `MannequinStage` mount, `initSegmentationWorker()` sends a `16x16` dummy canvas (`prewarm` message) so the ONNX model downloads and compiles shaders before the user picks a garment.
 - `buildCutout()` resizes the image to `CUTOUT_MAX = 768` and attempts worker segmentation first.
 - If the worker is still initializing, times out (`> 4000ms`), fails on an unsupported device, or yields fewer than 16 foreground pixels, `buildCutout()` seamlessly falls back to the border flood-fill + 2-pixel fringe peel:
   - Shoes/socks: `maxDist = 18`, `step = 5` (no fringe peel, preserving white soles).
   - Clothes: `maxDist = 44`, `step = 14`, plus 2-pass fringe peel (`bgDist < maxDist * 2.2`).
 
-### 3.2 Separating fabric from print with Oklab (`src/lib/oklab.ts`)
+### 3.2 Separating fabric from print with Oklab (`src/lib/oklab.ts`) & Linear Textures
 
 1. **Fabric colour** = most common colour (`dominantOf`, 16 levels per channel, fullest bucket averaged).
-2. **Perceptual Oklab distance** (`rgbToOklab` + `oklabDistance`):
+2. **Single-gamma linear texture upload:** `buildBandTexture()` and `buildPhotoTexture()` convert sRGB (`0..255`) via `THREE.Color.convertSRGBToLinear()` **once** into `HalfFloatType` `LinearSRGBColorSpace` `DataTexture`s (`envMapIntensity = 0.14`, no `222` soften washout and no manual `pow(2.2)` shader re-gamma), keeping light/pastel fabrics true to hue.
+3. **Perceptual Oklab distance** (`rgbToOklab` + `oklabDistance`):
    - Converts sRGB pixels via a 256-entry linear lookup table into Oklab `[L, a, b]`.
    - Distances are weighted as `hypot(0.35 * dL, 1.8 * hypot(da, db))`:
      - **Lightness weight `0.35`:** Fabric folds, creases, and shadows mostly alter `L` and are ignored.
      - **Chroma weight `1.8`:** Subtle hue/saturation differences are amplified so faint pastel prints on white or grey fabric are preserved.
    - **Thresholds:**
-     - Clothes: `fadeFrom = 0.105`, `fadeTo = 0.235`, `edgePx = 4` (plus top 4% collar skip on tops).
+     - Dark / mid-tone clothes: `fadeFrom = 0.105`, `fadeTo = 0.235`, `edgePx = 4` (plus top 4% collar skip on tops).
+     - Bright white / off-white clothes (`domL > 0.85`): `fadeFrom = 0.065`, `fadeTo = 0.16` so light grey/silver lettering and borders stay crisp.
      - Shoes / socks: `fadeFrom = 0.075`, `fadeTo = 0.18`, `edgePx = 1`.
    - **De-spill (colour un-mixing):** Soft edge pixels un-mix the matched dominant fabric/sole/upper colour so white or pastel graphics do not pick up a dark halo.
+
+### 3.2b Sleeveless / Tank-Top Detection (`analyzeGarment` & `resolveSpec`)
+
+- `analyzeGarment()` measures median opaque widths around `y = 22%` from top (`shoulderSpan`) and `y = 45%` from top (`chestWidth`).
+- If `shoulderSpan / chestWidth < 1.18`, `resolveSpec()` classifies the top as sleeveless (`armMinY = base.maxY`, `maxX = base.armX`), tightening `uClipMaxX` to the torso width (`0.19 * size.x`) so no floating shoulder caps appear on the arms.
 
 ### 3.3 `patternMode` switch (`decal` vs `allover`)
 
@@ -98,9 +106,9 @@ Instead of always extruding the mannequin's bare foot mesh, shoe rendering check
 ### 3.5 Caching, Micro-Weave Shader & 60fps Clipping
 
 - **L1 + L2 Cache (`src/lib/garmentCache.ts`):**
-  - Keyed by `hashGarmentSource(imageUrl, category)` (deterministic 64-bit FNV-1a hash).
+  - Keyed by `hashGarmentSource(imageUrl, category)` (deterministic 64-bit FNV-1a hash, `CACHE_VERSION = "v2"`).
   - **L1:** In-memory `Map` (LRU capped at 64 entries) for synchronous/sub-millisecond hits.
-  - **L2:** `IndexedDB` (`fit-check-garment-cache`, store `cutouts`) persisting `{ cutoutImageData, dominantColor, patternMode, shoeColors, resolvedSpec }` across reloads so switching wardrobe items is instant.
+  - **L2:** `IndexedDB` (`fit-check-garment-cache`, `DB_VERSION = 2`, store `cutouts`) persisting `{ cutoutImageData, dominantColor, patternMode, shoeColors, resolvedSpec }` across reloads so switching wardrobe items is instant.
 - **Micro-Weave Shader:**
   - `createWeaveNormalTexture()` builds a seamless `64x64` procedural woven-fabric normal `DataTexture` (`RepeatWrapping`) once per stage.
   - The fragment shader computes a screen-space cotangent frame (`dFdx`/`dFdy`) and blends subtle normal perturbation (`uWeaveStrength = 0.24` on cloth, `0.12` on shoes, attenuated slightly over heavy decals) so unprinted fabric reads like woven textile.

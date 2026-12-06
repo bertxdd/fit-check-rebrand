@@ -85,6 +85,8 @@ type GarmentAnalysis = {
   height: number; // silhouette height in analysis pixels (0 = could not measure)
   width: number; // widest part of the silhouette
   hemWidth: number; // typical width near the bottom edge
+  shoulderSpan: number; // opaque width near shoulder/armhole line (~22% from top)
+  chestWidth: number; // opaque torso width near mid-chest (~45% from top)
 };
 
 const categoryOrder: Category[] = ["hat", "tshirt", "sweater", "hoodie", "jacket", "short", "socks", "shoes"];
@@ -188,7 +190,30 @@ function initSegmentationWorker() {
       pendingSegmentations.clear();
     };
 
-    segWorker.postMessage({ type: "init" });
+    // Pre-warm immediately on mount with a tiny 16x16 dummy canvas so ONNX downloads
+    // and compiles shaders before the user clicks any garment.
+    let prewarmed = false;
+    if (typeof document !== "undefined") {
+      const dummyCanvas = document.createElement("canvas");
+      dummyCanvas.width = 16;
+      dummyCanvas.height = 16;
+      const dummyCtx = dummyCanvas.getContext("2d");
+      if (dummyCtx) {
+        dummyCtx.fillStyle = "#ffffff";
+        dummyCtx.fillRect(0, 0, 16, 16);
+        dummyCtx.fillStyle = "#222222";
+        dummyCtx.fillRect(4, 4, 8, 8);
+        const dummyData = new Uint8ClampedArray(dummyCtx.getImageData(0, 0, 16, 16).data);
+        segWorker.postMessage(
+          { type: "prewarm", width: 16, height: 16, data: dummyData.buffer },
+          [dummyData.buffer],
+        );
+        prewarmed = true;
+      }
+    }
+    if (!prewarmed) {
+      segWorker.postMessage({ type: "init" });
+    }
   } catch {
     segWorkerStatus = "failed";
     segWorker = null;
@@ -426,7 +451,15 @@ function normalizeMannequin(THREE: ThreeModule, source: Group, bodyType: Mannequ
 // average color and silhouette (length, width, width near the hem). Cached per texture.
 function analyzeGarment(THREE: ThreeModule, texture: Texture, category: Category): GarmentAnalysis {
   if (texture.userData.analysis) return texture.userData.analysis as GarmentAnalysis;
-  const result: GarmentAnalysis = { color: new THREE.Color("#cccccc"), accent: null, height: 0, width: 0, hemWidth: 0 };
+  const result: GarmentAnalysis = {
+    color: new THREE.Color("#cccccc"),
+    accent: null,
+    height: 0,
+    width: 0,
+    hemWidth: 0,
+    shoulderSpan: 0,
+    chestWidth: 0,
+  };
   // Shoes have white soles that are close to a white photo background, so use a tighter cutoff.
   const bgCutoff = category === "shoes" || category === "socks" ? 16 : 38;
   try {
@@ -534,6 +567,22 @@ function analyzeGarment(THREE: ThreeModule, texture: Texture, category: Category
         result.height = bottom - top + 1;
         result.width = widest;
         result.hemWidth = hemRows.length ? hemRows[Math.floor(hemRows.length / 2)] : widest;
+
+        const bandMedianWidth = (frac: number) => {
+          const span = bottom - top;
+          const centerY = top + Math.round(span * frac);
+          const halfBand = Math.max(1, Math.round(span * 0.03));
+          const samples: number[] = [];
+          for (let y = Math.max(top, centerY - halfBand); y <= Math.min(bottom, centerY + halfBand); y++) {
+            const wRow = extent(y);
+            if (wRow > 0) samples.push(wRow);
+          }
+          if (!samples.length) return 0;
+          samples.sort((a, b) => a - b);
+          return samples[Math.floor(samples.length / 2)];
+        };
+        result.shoulderSpan = bandMedianWidth(0.22);
+        result.chestWidth = bandMedianWidth(0.45);
       }
     }
   } catch {
@@ -574,14 +623,22 @@ function resolveSpec(category: Category, analysis: GarmentAnalysis, hasBottom: b
     const minY = Math.max(TOP_LOWEST_HEM, base.maxY - (base.maxY - base.minY) * lengthScale);
 
     const span = analysis.width / analysis.hemWidth;
+    const hasShoulderMetrics = analysis.shoulderSpan > 0 && analysis.chestWidth > 0;
+    const isSleeveless = hasShoulderMetrics
+      ? analysis.shoulderSpan / analysis.chestWidth < 1.18
+      : span < SLEEVELESS_SPAN;
+
     let armMinY: number;
-    if (span < SLEEVELESS_SPAN) {
-      armMinY = 0.8;
+    let maxX: number | undefined = base.maxX;
+    if (isSleeveless) {
+      armMinY = base.maxY;
+      // Tighten clipping to torso width so sleeveless/tank tops never render floating shoulder caps.
+      maxX = base.armX;
     } else {
       const t = clamp((span - SHORT_SLEEVE_SPAN) / (LONG_SLEEVE_SPAN - SHORT_SLEEVE_SPAN), 0, 1);
       armMinY = 0.7 + (0.5 - 0.7) * t;
     }
-    return applyHasBottomToSpec(category, { ...base, minY, armMinY }, hasBottom);
+    return applyHasBottomToSpec(category, { ...base, minY, armMinY, ...(maxX !== undefined ? { maxX } : {}) }, hasBottom);
   }
 
   return base;
@@ -612,8 +669,8 @@ function clipPolygonY(poly: ClipVertex[], limit: number, keepAbove: boolean): Cl
 // ---------- Photo cutout: the wardrobe photo becomes the garment's texture ----------
 
 type Cutout = {
-  photo: import("three").CanvasTexture; // cropped photo, background transparent (premultiplied)
-  bands: import("three").CanvasTexture; // 1 x N strip: colour by height (sole/upper for shoes, flat otherwise)
+  photo: DataTexture; // cropped linear-space photo, background transparent (premultiplied)
+  bands: DataTexture; // 1 x N linear strip: colour by height (sole/upper for shoes, flat otherwise)
   pair: boolean; // the photo shows a pair (shoes/socks): both feet read from the same photo
   patternMode: PatternMode;
   shoeTemplate: ShoeTemplateName;
@@ -668,29 +725,30 @@ function buildBandTexture(
   isShoe: boolean,
   dominantColor: [number, number, number],
   shoeColors: CachedShoeColors | null,
-): import("three").CanvasTexture {
+): DataTexture {
   const bandRows = isShoe ? SHOE_BAND_ROWS : 2;
-  const bandCanvas = document.createElement("canvas");
-  bandCanvas.width = 1;
-  bandCanvas.height = bandRows;
-  const bandCtx = bandCanvas.getContext("2d");
-  const soften = (c: [number, number, number]): [number, number, number] => {
-    const m = Math.max(c[0], c[1], c[2]);
-    return m > 222 ? [(c[0] * 222) / m, (c[1] * 222) / m, (c[2] * 222) / m] : c;
-  };
-  if (bandCtx) {
-    const upper = shoeColors?.upper ?? dominantColor;
-    const sole = shoeColors?.sole ?? dominantColor;
-    for (let r = 0; r < bandRows; r++) {
-      const heightFraction = 1 - (r + 0.5) / bandRows; // canvas row 0 = top of the item
-      const color = soften(isShoe ? (heightFraction < SOLE_HEIGHT ? sole : upper) : dominantColor);
-      bandCtx.fillStyle = `rgb(${Math.round(color[0])},${Math.round(color[1])},${Math.round(color[2])})`;
-      bandCtx.fillRect(0, r, 1, 1);
-    }
+  const data = new Uint16Array(bandRows * 4);
+  const linearColor = new THREE.Color();
+  const upper = shoeColors?.upper ?? dominantColor;
+  const sole = shoeColors?.sole ?? dominantColor;
+
+  for (let r = 0; r < bandRows; r++) {
+    // DataTexture row 0 maps to v = 0 (bottom of the item) and row bandRows - 1 to v = 1 (top).
+    const heightFraction = (r + 0.5) / bandRows;
+    const rgb = isShoe ? (heightFraction < SOLE_HEIGHT ? sole : upper) : dominantColor;
+    // Convert sRGB (0..255) to linear space once without double-gamma or soften washout.
+    linearColor
+      .setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, THREE.LinearSRGBColorSpace)
+      .convertSRGBToLinear();
+    const o = r * 4;
+    data[o] = THREE.DataUtils.toHalfFloat(linearColor.r);
+    data[o + 1] = THREE.DataUtils.toHalfFloat(linearColor.g);
+    data[o + 2] = THREE.DataUtils.toHalfFloat(linearColor.b);
+    data[o + 3] = THREE.DataUtils.toHalfFloat(1.0);
   }
 
-  const bands = new THREE.CanvasTexture(bandCanvas);
-  bands.colorSpace = THREE.SRGBColorSpace;
+  const bands = new THREE.DataTexture(data, 1, bandRows, THREE.RGBAFormat, THREE.HalfFloatType);
+  bands.colorSpace = THREE.LinearSRGBColorSpace;
   bands.generateMipmaps = false;
   bands.minFilter = THREE.LinearFilter;
   bands.magFilter = THREE.LinearFilter;
@@ -702,16 +760,34 @@ function buildPhotoTexture(
   THREE: ThreeModule,
   imageData: ImageData,
   anisotropy: number,
-): import("three").CanvasTexture {
-  const cropCanvas = document.createElement("canvas");
-  cropCanvas.width = imageData.width;
-  cropCanvas.height = imageData.height;
-  const cropCtx = cropCanvas.getContext("2d");
-  cropCtx?.putImageData(imageData, 0, 0);
+): DataTexture {
+  const { width, height, data: src } = imageData;
+  const dst = new Uint16Array(width * height * 4);
+  const linearColor = new THREE.Color();
 
-  const photo = new THREE.CanvasTexture(cropCanvas);
-  photo.colorSpace = THREE.SRGBColorSpace;
-  photo.premultiplyAlpha = true; // no dark fringe where the cutout edge is filtered
+  for (let y = 0; y < height; y++) {
+    // Flip vertically so DataTexture v = 0 matches image bottom and v = 1 matches image top.
+    const srcRow = y * width * 4;
+    const dstRow = (height - 1 - y) * width * 4;
+    for (let x = 0; x < width; x++) {
+      const si = srcRow + x * 4;
+      const di = dstRow + x * 4;
+      const alpha = src[si + 3] / 255;
+      linearColor
+        .setRGB(src[si] / 255, src[si + 1] / 255, src[si + 2] / 255, THREE.LinearSRGBColorSpace)
+        .convertSRGBToLinear();
+      dst[di] = THREE.DataUtils.toHalfFloat(linearColor.r * alpha);
+      dst[di + 1] = THREE.DataUtils.toHalfFloat(linearColor.g * alpha);
+      dst[di + 2] = THREE.DataUtils.toHalfFloat(linearColor.b * alpha);
+      dst[di + 3] = THREE.DataUtils.toHalfFloat(alpha);
+    }
+  }
+
+  const photo = new THREE.DataTexture(dst, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
+  photo.colorSpace = THREE.LinearSRGBColorSpace;
+  photo.minFilter = THREE.LinearFilter;
+  photo.magFilter = THREE.LinearFilter;
+  photo.generateMipmaps = false;
   photo.anisotropy = anisotropy;
   photo.needsUpdate = true;
   return photo;
@@ -1023,8 +1099,10 @@ async function buildCutout(
     // and weight chroma tightly (1.8) so faint pastel prints on white/grey fabric stay crisp.
     const refs: [number, number, number][] = isShoe ? [upper, sole] : [overall];
     const refLabs: OklabColor[] = refs.map(([r, g, b]) => rgbToOklab(r, g, b));
-    const fadeFrom = isFoot ? 0.075 : 0.105; // Oklab weighted distance where print begins
-    const fadeTo = isFoot ? 0.18 : 0.235; // ...and where it becomes fully opaque print
+    // Lower print thresholds on bright white/off-white garments so light grey/silver lettering stays visible.
+    const isLightGarment = !isFoot && refLabs[0][0] > 0.85;
+    const fadeFrom = isFoot ? 0.075 : isLightGarment ? 0.065 : 0.105; // Oklab weighted distance where print begins
+    const fadeTo = isFoot ? 0.18 : isLightGarment ? 0.16 : 0.235; // ...and where it becomes fully opaque print
     const edgePx = isFoot ? 1 : 4;
     const isTop = category === "tshirt" || category === "sweater" || category === "hoodie" || category === "jacket";
     const skipRows = isTop ? Math.round(bh * 0.04) : 0;
@@ -1423,14 +1501,14 @@ varying vec3 vClipPos;`,
           float wrapU = vProjUv.x + (1.0 - clamp(vFacing, 0.0, 1.0)) * (vClipPos.z * 2.2);
           vec2 wrappedUv = mirrorTileUv(vec2(wrapU, vProjUv.y));
           vec4 patternSample = texture2D(photoMap, wrappedUv);
-          vec3 patternColor = min(pow(pow(patternSample.rgb, vec3(1.0 / 2.2)) / max(patternSample.a, 0.0001), vec3(2.2)), vec3(1.0));
+          vec3 patternColor = min(patternSample.rgb / max(patternSample.a, 0.0001), vec3(1.0));
           diffuseColor.rgb = mix(baseColor, patternColor, patternSample.a);
           decalAlphaMask = patternSample.a * 0.4;
         } else {
           // Decal mode: plain fabric everywhere + front-facing print blended via smoothstep(0.2, 0.6, facing).
           vec4 decal = texture2D(photoMap, vProjUv);
-          // The decal is stored premultiplied and sRGB encoded: undo that to get its true colour.
-          vec3 decalColor = min(pow(pow(decal.rgb, vec3(1.0 / 2.2)) / max(decal.a, 0.0001), vec3(2.2)), vec3(1.0));
+          // Photo texture is stored premultiplied in linear space: un-premultiply without double gamma.
+          vec3 decalColor = min(decal.rgb / max(decal.a, 0.0001), vec3(1.0));
           float inside = step(0.0, vProjUv.x) * step(vProjUv.x, 1.0) * step(0.0, vProjUv.y) * step(vProjUv.y, 1.0);
           float facing = smoothstep(0.2, 0.6, vFacing) * inside;
           float blend = decal.a * facing;
@@ -1624,7 +1702,7 @@ function addClothing(
     color: cutout ? "#ffffff" : analysis.color,
     roughness: 0.92,
     metalness: 0,
-    envMapIntensity: 0.35,
+    envMapIntensity: 0.14,
     polygonOffset: true,
     polygonOffsetFactor: -1,
   });
@@ -1635,7 +1713,7 @@ function addClothing(
   const clipMaxX = templateData
     ? 10.0
     : spec.maxX !== undefined
-      ? (spec.maxX + 0.04) * size.x
+      ? (spec.armX !== undefined ? spec.maxX : spec.maxX + 0.04) * size.x
       : 10.0;
 
   attachGarmentShader(THREE, material, {
@@ -1676,7 +1754,10 @@ function updateOutfitClipUniforms(instance: StageInstance) {
 
     uniforms.uClipMinY.value = yAt(meta.spec.minY) - 1e-4;
     uniforms.uClipMaxY.value = yAt(meta.spec.maxY) + 1e-4;
-    uniforms.uClipMaxX.value = meta.spec.maxX !== undefined ? (meta.spec.maxX + 0.04) * size.x : 10.0;
+    uniforms.uClipMaxX.value =
+      meta.spec.maxX !== undefined
+        ? (meta.spec.armX !== undefined ? meta.spec.maxX : meta.spec.maxX + 0.04) * size.x
+        : 10.0;
     uniforms.uClipCenterX.value = center.x;
   });
 }
@@ -2057,6 +2138,8 @@ export default function MannequinStage({
                 height: cached.cutoutImageData.height,
                 width: cached.cutoutImageData.width,
                 hemWidth: cached.cutoutImageData.width,
+                shoulderSpan: 0,
+                chestWidth: 0,
               };
               const baseSpec = cached.resolvedSpec ?? garmentSpecs[entry.category];
               if (!baseSpec) return { ...entry, skip: true as const };
