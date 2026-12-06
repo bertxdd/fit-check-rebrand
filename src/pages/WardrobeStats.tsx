@@ -57,7 +57,16 @@ export default function WardrobeStats() {
                   <div key={cat} className="category-row">
                     <span className="category-name">{LABELS[cat]}</span>
                     <div className="category-bar-wrap">
-                      <div className="category-bar" style={{ width: `${percentage}%` }} />
+                      <div
+                        className="category-bar-track"
+                        role="progressbar"
+                        aria-label={`${LABELS[cat]} percentage of wardrobe`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={percentage}
+                      >
+                        <div className="category-bar" style={{ width: `${percentage}%` }} />
+                      </div>
                       <span className="category-count">{count} ({percentage}%)</span>
                     </div>
                   </div>

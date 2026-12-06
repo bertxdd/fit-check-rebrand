@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { groupByCategory, useItems } from "../hooks/useItems";
 import { deleteFit, listFits, mixAndMatch, saveFit, type Selection } from "../lib/fits";
-import { CATEGORIES, type Category } from "../lib/categories";
+import { EXTRA_CATEGORIES, MAIN_CATEGORIES, type Category } from "../lib/categories";
 import { LABELS } from "../lib/labels";
 import { imageUrl } from "../lib/supabase";
 import { errorMessage } from "../lib/errors";
 import type { Item } from "../lib/types";
+import { useDragScroll } from "../hooks/useDragScroll";
 import MannequinStage from "../components/MannequinStage";
 import FlatLay from "../components/FlatLay";
 
@@ -24,6 +25,8 @@ export default function Fits() {
   const [selection, setSelection] = useState<Selection>({});
   const [locked, setLocked] = useState<Set<Category>>(new Set());
   const [rackCategory, setRackCategory] = useState<Category>("tshirt");
+  const [rackShowExtra, setRackShowExtra] = useState(false);
+  const rackScrollHandlers = useDragScroll<HTMLDivElement>();
   const [bodyTypeValue, setBodyTypeValue] = useState(50);
   const [bodySizeValue, setBodySizeValue] = useState(100);
   const [bodyPanelOpen, setBodyPanelOpen] = useState(false);
@@ -35,6 +38,9 @@ export default function Fits() {
   const location = useLocation();
   const navigate = useNavigate();
   const savedView = searchParams.get("saved") === "1";
+  const rackCategories = rackShowExtra
+    ? [...MAIN_CATEGORIES, ...EXTRA_CATEGORIES]
+    : [...MAIN_CATEGORIES, ...(EXTRA_CATEGORIES.includes(rackCategory) ? [rackCategory] : [])];
 
   const loadFits = useCallback(async () => {
     try {
@@ -238,10 +244,20 @@ export default function Fits() {
               <h2>The garment rack</h2>
               <p>Tap a piece to add it to your look.</p>
             </div>
-            <div className="rack-tabs" role="tablist" aria-label="Garment categories">
-              {CATEGORIES.map((category) => (
-                <button key={category} role="tab" aria-selected={rackCategory === category} className={rackCategory === category ? "selected" : ""} onClick={() => setRackCategory(category)}>{LABELS[category]}</button>
-              ))}
+            <div className="rack-tab-bar">
+              <div className="rack-tabs" role="tablist" aria-label="Garment categories" {...rackScrollHandlers}>
+                {rackCategories.map((category) => (
+                  <button key={category} role="tab" aria-selected={rackCategory === category} className={rackCategory === category ? "selected" : ""} onClick={() => setRackCategory(category)}>{LABELS[category]}</button>
+                ))}
+              </div>
+              <button
+                className={`filter-pill more-toggle ${rackShowExtra ? "expanded" : ""}`}
+                onClick={() => setRackShowExtra(!rackShowExtra)}
+                aria-expanded={rackShowExtra}
+                aria-label={rackShowExtra ? "Show fewer garment categories" : "Show more garment categories"}
+              >
+                {rackShowExtra ? "−" : "+"}
+              </button>
             </div>
             {byCategory[rackCategory].length ? (
               <div className="rack-grid">

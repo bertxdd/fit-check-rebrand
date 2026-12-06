@@ -6,6 +6,7 @@ import { LABELS } from "../lib/labels";
 import { imageUrl } from "../lib/supabase";
 import { errorMessage } from "../lib/errors";
 import { OPEN_ADD_ITEM_EVENT } from "../lib/events";
+import { useDragScroll } from "../hooks/useDragScroll";
 import type { Category } from "../lib/categories";
 import type { Item } from "../lib/types";
 
@@ -60,6 +61,7 @@ export default function Wardrobe() {
   const [search, setSearch] = useState("");
   const [msg, setMsg] = useState("");
   const [showExtra, setShowExtra] = useState(false);
+  const filterScrollHandlers = useDragScroll<HTMLDivElement>();
 
   const shown = useMemo(() => items.filter((item) => {
     const matchesCategory = filter === "all" || categoriesInFilter[filter].includes(item.category);
@@ -92,19 +94,21 @@ export default function Wardrobe() {
           {search && <button type="button" onClick={() => setSearch("")} aria-label="Clear search">×</button>}
         </label>
       </div>
-      <div className="filter-row" role="tablist" aria-label="Filter wardrobe by category">
-        {allFilters.map((item) => (
-          <button key={item.key} className={`filter-pill ${filter === item.key ? "selected" : ""}`} onClick={() => setFilter(item.key)} role="tab" aria-selected={filter === item.key}>
-            {item.label}{item.key === "all" && <span className="filter-count">{items.length}</span>}
-          </button>
-        ))}
+      <div className="wardrobe-filter-bar">
+        <div className="filter-row" role="tablist" aria-label="Filter wardrobe by category" {...filterScrollHandlers}>
+          {allFilters.map((item) => (
+            <button key={item.key} className={`filter-pill ${filter === item.key ? "selected" : ""}`} onClick={() => setFilter(item.key)} role="tab" aria-selected={filter === item.key}>
+              {item.label}{item.key === "all" && <span className="filter-count">{items.length}</span>}
+            </button>
+          ))}
+        </div>
         <button
           className={`filter-pill more-toggle ${showExtra ? "expanded" : ""}`}
           onClick={() => setShowExtra(!showExtra)}
           aria-expanded={showExtra}
           aria-label={showExtra ? "Show fewer categories" : "Show more categories"}
         >
-          {showExtra ? "−" : "＋"} More
+          {showExtra ? "−" : "+"}
         </button>
       </div>
       {(error || msg) && <p role="alert" className="form-message error">{error || msg}</p>}
